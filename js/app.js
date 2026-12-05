@@ -461,10 +461,11 @@ const App = (() => {
     _bindReportModal();
     navTo('dashboard');
     _refreshDashboard();
-    _initAdminPanel();
+    _initAdminPanel({ skipCloudTest: true });
 
-    // Startup Cloud Sync: checks if device is empty to auto-restore, or if cloud has updates
-    _runStartupCloudSync();
+    // Startup Cloud Sync: checks if device is empty to auto-restore, pulls peer updates, or pushes pending offline edits
+    await _runStartupCloudSync();
+    _initSupabaseUI({ skipTopbarUpdate: true });
   }
 
   // ── Navigation ─────────────────────────────────────────────
@@ -3899,7 +3900,7 @@ Tax & Financial Consultancy Services`);
   }
 
   // ── Admin Panel ─────────────────────────────────────────────
-  function _initAdminPanel() {
+  function _initAdminPanel(opts = {}) {
     // Reset tab filter so all setting cards are fully visible when viewing Admin
     if (typeof filterAdminSection === 'function') {
       filterAdminSection('all');
@@ -3925,7 +3926,7 @@ Tax & Financial Consultancy Services`);
     try { _renderSlipCompanies(); } catch (e) { console.error('Error rendering slip companies:', e); }
     try { _populateDynamicDropdowns(); } catch (e) { console.error('Error populating dynamic dropdowns:', e); }
     try { updateProjectStorageStats(); } catch (e) { console.error('Error updating storage stats:', e); }
-    try { _initSupabaseUI(); } catch (e) { console.error('Error initializing Supabase UI:', e); }
+    try { _initSupabaseUI({ skipCloudTest: !!opts.skipCloudTest, skipTopbarUpdate: !!opts.skipCloudTest }); } catch (e) { console.error('Error initializing Supabase UI:', e); }
     try { _updateAdminSummaryStats(); } catch (e) { console.error('Error updating admin summary stats:', e); }
     try { _updateAdminPinDisplays(); } catch (e) { console.error('Error updating admin PIN displays:', e); }
   }
@@ -3979,6 +3980,7 @@ Tax & Financial Consultancy Services`);
     ssinfotech_slip_companies: 'array',
     ssinfotech_slip_records: 'array',
     ssinfotech_statement_records: 'array',
+    ssinfotech_deleted_tombstones: 'object',
   };
 
   function _backupKeys() {
@@ -4046,7 +4048,8 @@ Tax & Financial Consultancy Services`);
         if (!['light', 'dark'].includes(value)) throw new Error('The saved theme is invalid.');
         return;
       }
-      if (key === 'ssinfotech_supabase_config' || key === 'ssinfotech_device_id') {
+      if (key === 'ssinfotech_supabase_config' || key === 'ssinfotech_device_id' ||
+          key === 'ssinfotech_last_mutation' || key === 'ssinfotech_client_view_mode') {
         // Older backups captured these per-device keys; accept and ignore them.
         return;
       }
@@ -4189,6 +4192,15 @@ Tax & Financial Consultancy Services`);
   function _refreshAllActiveViews() {
     _refreshDashboard();
     _renderClientTable();
+    try { _populateDynamicDropdowns(); } catch (e) {}
+    try { _renderAYTable(); } catch (e) {}
+    try { _renderCustomAYs(); } catch (e) {}
+    try { _renderDeductors(); } catch (e) {}
+    try { _renderBankConfigs(); } catch (e) {}
+    try { _renderNatureCodes(); } catch (e) {}
+    try { _renderSlipCompanies(); } catch (e) {}
+    try { _updateAdminSummaryStats(); } catch (e) {}
+    try { updateProjectStorageStats(); } catch (e) {}
     if (typeof _renderSalarySlipClientsInMainView === 'function') {
       try { _renderSalarySlipClientsInMainView(); } catch (e) {}
     }
@@ -4203,9 +4215,6 @@ Tax & Financial Consultancy Services`);
     }
     if (typeof renderSavedSalaryStatements === 'function') {
       try { renderSavedSalaryStatements(); } catch (e) {}
-    }
-    if (document.getElementById('page-admin')?.classList.contains('active')) {
-      try { _initAdminPanel(); } catch (e) {}
     }
   }
 
@@ -4282,13 +4291,16 @@ Tax & Financial Consultancy Services`);
         });
       } else {
         const res = await SupabaseSync.pushBackup('Quick Sync');
+        if (res && res.mergedFromCloud) {
+          _refreshAllActiveViews();
+        }
         if (res && res.skipped) {
-          _updateTopbarCloudState('synced', 'Cloud Ready');
+          _updateTopbarCloudState('synced', res.mergedFromCloud ? 'Cloud Synced' : 'Cloud Ready');
         } else {
           _updateTopbarCloudState('synced', 'Cloud Synced');
           _showCloudToast({
             title: '☁️ Cloud Backup Successful',
-            message: `Uploaded ${res.stats.clients} clients & ${res.stats.statementRecords} statements to Supabase.`,
+            message: `${res.mergedFromCloud ? 'Merged peer updates & uploaded' : 'Uploaded'} ${res.stats.clients} clients & ${res.stats.statementRecords} statements to Supabase.`,
             type: 'success'
           });
         }
@@ -4303,7 +4315,7 @@ Tax & Financial Consultancy Services`);
     }
   }
 
-  async function _initSupabaseUI() {
+  async function _initSupabaseUI(opts = {}) {
     if (typeof SupabaseSync === 'undefined') return;
     const cfg = SupabaseSync.getConfig();
     _setVal('supabase-url', cfg.url || '');
@@ -4321,6 +4333,9 @@ Tax & Financial Consultancy Services`);
         if (lastSyncEl) {
           const d = new Date().toLocaleTimeString('en-IN');
           lastSyncEl.innerHTML = `Last Sync: <strong class="text-success">${d} (Auto)</strong>`;
+        }
+        if (e.detail?.mergedFromCloud) {
+          _refreshAllActiveViews();
         }
         _updateTopbarCloudState('synced', 'Cloud Synced');
       });
@@ -4346,10 +4361,20 @@ Tax & Financial Consultancy Services`);
         });
       });
 
-      // Tab visibility & focus auto-refresh event
+      // Tab visibility, focus, reconnect & multi-tab auto-refresh event
       window.addEventListener('supabase:visibility-synced', (e) => {
         _updateTopbarCloudState('synced', 'Cloud Synced');
         _refreshAllActiveViews();
+        if (e.detail?.status === 'tab_synced') return;
+        if (e.detail?.pushedPending) {
+          _showCloudToast({
+            title: '☁️ Pending Changes Synced',
+            message: 'Offline/pending local edits were uploaded to Supabase.',
+            type: 'success',
+            delay: 4000
+          });
+          return;
+        }
         const stats = e.detail?.stats || {};
         _showCloudToast({
           title: '⚡ Cloud Refreshed',
@@ -4378,25 +4403,34 @@ Tax & Financial Consultancy Services`);
       }
     }
 
-    _updateSupabaseBadge({ status: 'checking', message: 'Checking Cloud Status...' });
     if (typeof SupabaseSync !== 'undefined' && typeof SupabaseSync.getRealtimeStatus === 'function') {
       _updateRealtimeBadge(SupabaseSync.getRealtimeStatus());
     }
+
+    if (opts.skipCloudTest) return;
+
+    _updateSupabaseBadge({ status: 'checking', message: 'Checking Cloud Status...' });
 
     // Test connection asynchronously
     const res = await SupabaseSync.testConnection();
     if (res.success) {
       _updateSupabaseBadge({ status: 'connected', message: '🟢 Supabase Cloud Connected' });
-      _updateTopbarCloudState('synced', 'Cloud Synced');
+      if (!opts.skipTopbarUpdate) {
+        _updateTopbarCloudState('synced', 'Cloud Synced');
+      }
       if (SupabaseSync.isRealtimeEnabled()) {
         SupabaseSync.startRealtimeSync();
       }
     } else if (res.tableMissing) {
       _updateSupabaseBadge({ status: 'setup', message: '🟡 Table Setup Required (Click SQL Setup)' });
-      _updateTopbarCloudState('offline', 'Setup Required');
+      if (!opts.skipTopbarUpdate) {
+        _updateTopbarCloudState('offline', 'Setup Required');
+      }
     } else {
       _updateSupabaseBadge({ status: 'disconnected', message: '⚪ Cloud Offline / Disconnected' });
-      _updateTopbarCloudState('offline', 'Cloud Offline');
+      if (!opts.skipTopbarUpdate) {
+        _updateTopbarCloudState('offline', 'Cloud Offline');
+      }
     }
   }
 
@@ -5149,7 +5183,8 @@ Tax & Financial Consultancy Services`);
       }).filter(Boolean);
       if (needsSave) {
         admin.bankConfigs = repaired;
-        DB.saveAdmin(admin);
+        // Silent logo/legacy repair: don't trigger a false mutation on startup render
+        DB.saveAdmin(admin, false);
       }
       return repaired;
     }

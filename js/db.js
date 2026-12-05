@@ -12,9 +12,10 @@ const DB = (() => {
   const SLIP_COMP_KEY = 'ssinfotech_slip_companies';
   const SLIP_REC_KEY = 'ssinfotech_slip_records';
   const STMT_REC_KEY = 'ssinfotech_statement_records';
+  const TOMBSTONES_KEY = 'ssinfotech_deleted_tombstones';
 
   /** Collections that live in the bulk store (IndexedDB when available) */
-  const PERSIST_KEYS = [KEY, ADMIN_KEY, SLIP_COMP_KEY, SLIP_REC_KEY, STMT_REC_KEY];
+  const PERSIST_KEYS = [KEY, ADMIN_KEY, SLIP_COMP_KEY, SLIP_REC_KEY, STMT_REC_KEY, TOMBSTONES_KEY];
 
   /**
    * IndexedDB is the primary store. `_idb` stays null in environments
@@ -121,7 +122,9 @@ const DB = (() => {
 
   /** Check if local storage is completely empty of user data */
   function isEmpty() {
-    const clientCount = all().length;
+    // Include Recycle Bin clients (_rawAll) so trashing the last client doesn't
+    // make the workspace look like a brand-new device and resurrect cloud copies.
+    const clientCount = _rawAll().length;
     const stmtCount = getStatementRecords().length;
     const slipCount = getSlipRecords().length;
     const admin = getAdmin();
@@ -133,6 +136,53 @@ const DB = (() => {
     const hasCustomSlips = slipComps.length > 2;
 
     return clientCount === 0 && stmtCount === 0 && slipCount === 0 && !hasCustomBanks && !hasCustomDeds && !hasCustomAYs && !hasCustomCompany && !hasCustomSlips;
+  }
+
+  // ── Deletion Tombstones (for multi-PC delete sync) ────────
+  const TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
+
+  function getTombstones() {
+    try {
+      const parsed = JSON.parse(_readRaw(TOMBSTONES_KEY) || '{}') || {};
+      return {
+        clients: parsed.clients && typeof parsed.clients === 'object' ? parsed.clients : {},
+        statements: parsed.statements && typeof parsed.statements === 'object' ? parsed.statements : {},
+        slips: parsed.slips && typeof parsed.slips === 'object' ? parsed.slips : {},
+        companies: parsed.companies && typeof parsed.companies === 'object' ? parsed.companies : {},
+      };
+    } catch {
+      return { clients: {}, statements: {}, slips: {}, companies: {} };
+    }
+  }
+
+  function _recordTombstones(bucket, ids) {
+    if (!Array.isArray(ids) || !ids.length) return;
+    const map = getTombstones();
+    if (!map[bucket]) map[bucket] = {};
+    const now = Date.now();
+    const cutoff = now - TOMBSTONE_TTL_MS;
+
+    ids.forEach(id => {
+      if (id) map[bucket][String(id)] = now;
+    });
+
+    // Prune expired tombstones and cap size per bucket
+    Object.keys(map).forEach(b => {
+      const entries = Object.entries(map[b]).filter(([, ts]) => ts >= cutoff);
+      entries.sort((a, b) => b[1] - a[1]);
+      map[b] = Object.fromEntries(entries.slice(0, 500));
+    });
+
+    _writeRaw(TOMBSTONES_KEY, JSON.stringify(map), false);
+  }
+
+  function _clearTombstone(bucket, id) {
+    if (!id) return;
+    const map = getTombstones();
+    if (map[bucket] && Object.prototype.hasOwnProperty.call(map[bucket], String(id))) {
+      delete map[bucket][String(id)];
+      _writeRaw(TOMBSTONES_KEY, JSON.stringify(map), false);
+    }
   }
 
   /** Load all raw clients including trash */
@@ -233,6 +283,7 @@ const DB = (() => {
 
   /** Permanently remove client by ID */
   function permanentRemove(id) {
+    _recordTombstones('clients', [id]);
     const clients = _rawAll().filter(c => c.id !== id);
     _persist(clients);
   }
@@ -240,6 +291,7 @@ const DB = (() => {
   /** Bulk permanently delete clients */
   function bulkPermanentRemove(ids) {
     if (!Array.isArray(ids) || !ids.length) return 0;
+    _recordTombstones('clients', ids);
     const idSet = new Set(ids);
     const clients = _rawAll().filter(c => !idSet.has(c.id));
     _persist(clients);
@@ -248,7 +300,10 @@ const DB = (() => {
 
   /** Empty all records currently in Recycle Bin */
   function emptyTrash() {
-    const activeClients = _rawAll().filter(c => !c.deletedAt);
+    const raw = _rawAll();
+    const trashedIds = raw.filter(c => !!c.deletedAt).map(c => c.id);
+    if (trashedIds.length) _recordTombstones('clients', trashedIds);
+    const activeClients = raw.filter(c => !c.deletedAt);
     _persist(activeClients);
   }
 
@@ -416,8 +471,10 @@ const DB = (() => {
 
   /** Snapshot every app key as raw strings (local backup format) */
   const BACKUP_EXCLUDED_KEYS = new Set([
-    'ssinfotech_supabase_config', // per-device cloud credentials
-    'ssinfotech_device_id',       // per-device sync identity
+    'ssinfotech_supabase_config',   // per-device cloud credentials
+    'ssinfotech_device_id',         // per-device sync identity
+    'ssinfotech_last_mutation',     // transient per-device mutation marker
+    'ssinfotech_client_view_mode',  // per-device UI preference
   ]);
 
   function exportAll() {
@@ -508,8 +565,12 @@ const DB = (() => {
     catch { return {}; }
   }
 
-  function saveAdmin(config) {
-    _writeRaw(ADMIN_KEY, JSON.stringify(config));
+  function saveAdmin(config, triggerSync = true) {
+    const next = { ...(config || {}) };
+    if (triggerSync !== false) {
+      next.updatedAt = Date.now();
+    }
+    _writeRaw(ADMIN_KEY, JSON.stringify(next), triggerSync);
   }
 
   // ── Salary Slip Companies ──────────────────────────────────
@@ -546,18 +607,23 @@ const DB = (() => {
   function saveSlipCompany(company) {
     const list = getSlipCompanies();
     const idx = list.findIndex(c => c.id === company.id);
+    const now = Date.now();
     if (idx >= 0) {
-      list[idx] = { ...list[idx], ...company };
+      list[idx] = { ...list[idx], ...company, updatedAt: now };
+      company = list[idx];
     } else {
-      company.id = _uid();
-      company.createdAt = Date.now();
+      company.id = company.id || _uid();
+      company.createdAt = now;
+      company.updatedAt = now;
       list.unshift(company);
     }
+    _clearTombstone('companies', company.id);
     _writeRaw(SLIP_COMP_KEY, JSON.stringify(list));
     return company;
   }
 
   function removeSlipCompany(id) {
+    _recordTombstones('companies', [id]);
     const list = getSlipCompanies().filter(c => c.id !== id);
     _writeRaw(SLIP_COMP_KEY, JSON.stringify(list));
   }
@@ -608,11 +674,13 @@ const DB = (() => {
       record.updatedAt = Date.now();
       list.unshift(record);
     }
+    _clearTombstone('slips', record.id);
     _writeRaw(SLIP_REC_KEY, JSON.stringify(list));
     return record;
   }
 
   function removeSlipRecord(id) {
+    _recordTombstones('slips', [id]);
     const list = getSlipRecords().filter(r => r.id !== id);
     _writeRaw(SLIP_REC_KEY, JSON.stringify(list));
   }
@@ -729,6 +797,7 @@ const DB = (() => {
   }
 
   function deleteSlipCustomer(customerKey) {
+    const removedIds = [];
     const list = getSlipRecords().filter(r => {
       const name = (r.empName || 'Unnamed Employee').trim().toUpperCase();
       let compId = r.companyId || '';
@@ -737,8 +806,13 @@ const DB = (() => {
         if (found) compId = found.id;
       }
       const key = `${name}___${compId || (r.companyName || '').trim().toUpperCase()}`;
-      return key !== customerKey;
+      if (key === customerKey) {
+        if (r.id) removedIds.push(r.id);
+        return false;
+      }
+      return true;
     });
+    if (removedIds.length) _recordTombstones('slips', removedIds);
     _writeRaw(SLIP_REC_KEY, JSON.stringify(list));
     return true;
   }
@@ -778,6 +852,7 @@ const DB = (() => {
   }
 
   function removeStatementRecord(id) {
+    _recordTombstones('statements', [id]);
     const list = getStatementRecords().filter(r => r.id !== id);
     _writeRaw(STMT_REC_KEY, JSON.stringify(list));
   }
@@ -790,9 +865,14 @@ const DB = (() => {
     }
   }
 
-  function markSynced() {
+  function markSynced(syncedAt = 0) {
     try {
-      localStorage.setItem('ssinfotech_last_mutation', '0');
+      const current = getLastMutationTime();
+      // Only clear the pending mutation flag if no newer local edit occurred
+      // after the sync snapshot was captured.
+      if (!syncedAt || current <= syncedAt) {
+        localStorage.setItem('ssinfotech_last_mutation', '0');
+      }
     } catch { /* ignore */ }
   }
 
@@ -806,7 +886,7 @@ const DB = (() => {
            getStatementRecords, saveStatementRecord, removeStatementRecord,
            init, usingIndexedDB, getStorageEstimate, storageKeys,
            readKey, writeKey, exportAll, importAll, flush,
-           getLastMutationTime, markSynced };
+           getTombstones, getLastMutationTime, markSynced };
 })();
 
 if (typeof module !== 'undefined') {

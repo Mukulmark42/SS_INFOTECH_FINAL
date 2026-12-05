@@ -22,16 +22,23 @@ const SupabaseSync = (() => {
     autoSync: true,
     realtimeSync: true,
     lastSyncAt: null,
+    lastCloudSnapshotId: null,
+    lastCloudCreatedAt: 0,
     deviceId: _getOrCreateDeviceId(),
   };
 
   let _client = null;
   let _autoSyncTimer = null;
   let _isSyncing = false;
+  let _pendingAutoSync = false;
+  let _suppressAutoBackup = false;
+  let _activePushPromise = null;
   let _realtimeChannel = null;
+  let _realtimeChannelKey = null;
   let _realtimeStatus = 'idle'; // 'idle' | 'connecting' | 'connected' | 'error' | 'closed'
   let _incomingSyncTimer = null;
   let _workspaceColumnMissing = false;
+  let _broadcastChannel = null;
 
   function _getOrCreateDeviceId() {
     let id = localStorage.getItem('ssinfotech_device_id');
@@ -58,10 +65,44 @@ const SupabaseSync = (() => {
     try { localStorage.setItem(key, value); } catch { /* ignore */ }
   }
 
+  function _removeKey(key) {
+    if (typeof DB !== 'undefined' && DB && typeof DB.importAll === 'function') {
+      // Remove via IDBStore/localStorage cleanly when possible
+      if (typeof IDBStore !== 'undefined' && IDBStore && IDBStore.available && IDBStore.available()) {
+        IDBStore.remove(key);
+        return;
+      }
+    }
+    try { localStorage.removeItem(key); } catch { /* ignore */ }
+  }
+
   function _readJSON(key) {
     const raw = _readKey(key);
     if (raw == null) return null;
     try { return JSON.parse(raw); } catch { return null; }
+  }
+
+  /** Compare a cloud snapshot against last synced server metadata (immune to local clock skew) */
+  function _isCloudSnapshotNewer(snapshot, cfg) {
+    if (!snapshot || !snapshot.id) return false;
+    if (cfg.lastCloudSnapshotId && snapshot.id === cfg.lastCloudSnapshotId) return false;
+    if (snapshot.device_id && snapshot.device_id === cfg.deviceId) return false;
+    const cloudTime = snapshot.created_at ? new Date(snapshot.created_at).getTime() : 0;
+    if (cfg.lastCloudCreatedAt) {
+      return cloudTime > cfg.lastCloudCreatedAt;
+    }
+    // Legacy migration fallback with 5-minute clock-skew tolerance
+    const lastLocal = cfg.lastSyncAt ? new Date(cfg.lastSyncAt).getTime() : 0;
+    return cloudTime > Math.max(0, lastLocal - 5 * 60 * 1000);
+  }
+
+  function _notifySiblingTabs(type = 'synced') {
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        if (!_broadcastChannel) _broadcastChannel = new BroadcastChannel('ssinfotech_sync');
+        _broadcastChannel.postMessage({ type, at: Date.now() });
+      }
+    } catch { /* ignore */ }
   }
 
   function getWorkspaceId() {
@@ -102,14 +143,17 @@ const SupabaseSync = (() => {
     const cfg = getConfig();
     const table = cfg.tableName || DEFAULT_TABLE;
     const channelName = `realtime_${table}`;
+    const targetKey = `${table}:${cfg.workspaceId || 'public'}`;
 
-    // Avoid duplicate subscriptions to the exact same channel
-    if (_realtimeChannel && _realtimeStatus === 'connected') {
+    // Avoid tearing down a healthy or mid-handshake subscription for the same target
+    if (_realtimeChannel && _realtimeChannelKey === targetKey &&
+        (_realtimeStatus === 'connected' || _realtimeStatus === 'connecting')) {
       return;
     }
 
     stopRealtimeSync();
 
+    _realtimeChannelKey = targetKey;
     _realtimeStatus = 'connecting';
     _dispatchRealtimeStatus('connecting');
 
@@ -159,6 +203,7 @@ const SupabaseSync = (() => {
       }
     }
     _realtimeChannel = null;
+    _realtimeChannelKey = null;
     _realtimeStatus = 'idle';
     _dispatchRealtimeStatus('idle');
   }
@@ -178,8 +223,18 @@ const SupabaseSync = (() => {
     if (!record || !record.id) return;
     const cfg = getConfig();
 
+    // Ignore events belonging to a different workspace
+    if (record.workspace_id && cfg.workspaceId && record.workspace_id !== cfg.workspaceId) {
+      return;
+    }
+
     // Ignore self-published snapshots from this exact device to avoid echo
     if (record.device_id && record.device_id === cfg.deviceId) {
+      return;
+    }
+
+    // Ignore already-applied snapshot
+    if (cfg.lastCloudSnapshotId && record.id === cfg.lastCloudSnapshotId) {
       return;
     }
 
@@ -189,9 +244,8 @@ const SupabaseSync = (() => {
     _incomingSyncTimer = setTimeout(async () => {
       try {
         console.log(`⚡ Realtime Live Sync: Received snapshot "${record.label || 'Snapshot'}" from device ${record.device_id}`);
-        const lastSyncAt = cfg.lastSyncAt ? new Date(cfg.lastSyncAt).getTime() : 0;
         const lastMutation = (typeof DB !== 'undefined' && DB.getLastMutationTime) ? DB.getLastMutationTime() : 0;
-        const hasUnpushedLocal = lastMutation > lastSyncAt;
+        const hasUnpushedLocal = lastMutation > 0;
 
         const restoreRes = await restoreBackup(record.id, { merge: hasUnpushedLocal });
         if (typeof window !== 'undefined') {
@@ -212,17 +266,23 @@ const SupabaseSync = (() => {
    * Debounced Auto-Backup Trigger (runs 2s after last data modification)
    */
   function triggerAutoBackup(reason = 'Auto Sync') {
-    if (!isAutoSyncEnabled()) return;
+    if (_suppressAutoBackup || !isAutoSyncEnabled()) return;
 
-    // Safety guard: do not queue auto-sync if local storage has no user records
-    if (typeof DB !== 'undefined' && typeof DB.isEmpty === 'function' && DB.isEmpty()) {
+    // Safety guard: do not queue auto-sync if local storage has no user records and no deletion tombstones
+    const hasTombstones = _hasAnyTombstones();
+    if (typeof DB !== 'undefined' && typeof DB.isEmpty === 'function' && DB.isEmpty() && !hasTombstones) {
       return;
     }
 
     if (_autoSyncTimer) clearTimeout(_autoSyncTimer);
 
     _autoSyncTimer = setTimeout(async () => {
-      if (_isSyncing) return;
+      _autoSyncTimer = null;
+      if (_isSyncing) {
+        // Queue a follow-up push so edits made while another sync is in flight are never dropped
+        _pendingAutoSync = true;
+        return;
+      }
       try {
         _isSyncing = true;
         const res = await pushBackup(`${reason} (${new Date().toLocaleTimeString('en-IN')})`, true);
@@ -233,8 +293,21 @@ const SupabaseSync = (() => {
         console.warn('Silent auto-sync skipped/failed:', err.message);
       } finally {
         _isSyncing = false;
+        if (_pendingAutoSync) {
+          _pendingAutoSync = false;
+          setTimeout(() => triggerAutoBackup(reason), 400);
+        }
       }
     }, 2000);
+  }
+
+  function _hasAnyTombstones() {
+    if (typeof DB === 'undefined' || typeof DB.getTombstones !== 'function') return false;
+    const t = DB.getTombstones();
+    return Object.keys(t.clients || {}).length > 0 ||
+           Object.keys(t.statements || {}).length > 0 ||
+           Object.keys(t.slips || {}).length > 0 ||
+           Object.keys(t.companies || {}).length > 0;
   }
 
   /** Get configuration with fallback to boot defaults */
@@ -252,15 +325,33 @@ const SupabaseSync = (() => {
     return merged;
   }
 
-  /** Save updated configuration */
+  /** Update transient sync tracking metadata without tearing down Realtime */
+  function _saveSyncMeta(meta) {
+    const current = getConfig();
+    const updated = { ...current, ...meta };
+    localStorage.setItem(CONFIG_KEY, JSON.stringify(updated));
+    return updated;
+  }
+
+  /** Save updated configuration (only resets client/Realtime if connection settings changed) */
   function saveConfig(cfg) {
     const current = getConfig();
     const updated = { ...current, ...cfg };
     localStorage.setItem(CONFIG_KEY, JSON.stringify(updated));
-    stopRealtimeSync();
-    _client = null; // Reset client on config change
-    if (updated.realtimeSync !== false && updated.url && updated.anonKey) {
-      setTimeout(() => startRealtimeSync(), 300);
+    const connectionChanged =
+      updated.url !== current.url ||
+      updated.anonKey !== current.anonKey ||
+      updated.tableName !== current.tableName ||
+      updated.workspaceId !== current.workspaceId ||
+      updated.realtimeSync !== current.realtimeSync;
+
+    if (connectionChanged) {
+      stopRealtimeSync();
+      _client = null;
+      _workspaceColumnMissing = false;
+      if (updated.realtimeSync !== false && updated.url && updated.anonKey) {
+        setTimeout(() => startRealtimeSync(), 300);
+      }
     }
     return updated;
   }
@@ -321,20 +412,21 @@ const SupabaseSync = (() => {
     }
   }
 
+  const SYNC_DATA_KEYS = [
+    'ssinfotech_clients',
+    'ssinfotech_admin',
+    'ssinfotech_slip_companies',
+    'ssinfotech_slip_records',
+    'ssinfotech_statement_records',
+    'ssinfotech_deleted_tombstones',
+  ];
+
   /**
    * Collect all application data keys for cloud backup
    */
   function collectAllData() {
-    const keys = [
-      'ssinfotech_clients',
-      'ssinfotech_admin',
-      'ssinfotech_slip_companies',
-      'ssinfotech_slip_records',
-      'ssinfotech_statement_records',
-    ];
-
     const payload = {};
-    keys.forEach(k => {
+    SYNC_DATA_KEYS.forEach(k => {
       const raw = _readKey(k);
       if (raw == null || raw === '') return;
       try {
@@ -361,31 +453,54 @@ const SupabaseSync = (() => {
   }
 
   /**
-   * Push current local data as a cloud snapshot into Supabase
+   * Push current local data as a cloud snapshot into Supabase (serialized to avoid race conditions)
    */
   async function pushBackup(customLabel = '', isAuto = false, opts = {}) {
+    if (_activePushPromise) {
+      await _activePushPromise.catch(() => {});
+    }
+    const run = _executePushBackup(customLabel, isAuto, opts);
+    _activePushPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (_activePushPromise === run) _activePushPromise = null;
+    }
+  }
+
+  async function _executePushBackup(customLabel = '', isAuto = false, opts = {}) {
+    if (_autoSyncTimer) {
+      clearTimeout(_autoSyncTimer);
+      _autoSyncTimer = null;
+    }
     const client = getClient();
     if (!client) {
       throw new Error('Supabase is not configured. Please check your Project URL and Key.');
     }
     const cfg = getConfig();
+    const pushStartTime = Date.now();
+    let mergedFromCloud = false;
 
     // Merge-before-push: fold in any peer snapshot newer than our last
     // sync so two workstations can never overwrite each other's work.
     if (opts.mergeFirst !== false) {
-      try { await _mergeNewerCloudIntoLocal(); } catch (e) { /* non-fatal */ }
+      try {
+        const merged = await _mergeNewerCloudIntoLocal();
+        if (merged) mergedFromCloud = true;
+      } catch (e) { /* non-fatal */ }
     }
 
     const bundle = collectAllData();
     const label = customLabel || `Snapshot (${new Date().toLocaleString('en-IN')})`;
 
-    // Protection: NEVER push an empty backup during automatic sync to prevent wiping out existing data
+    // Protection: NEVER push an empty backup during automatic sync unless explicit deletions exist
     const isAutoSync = isAuto || label.startsWith('Auto Sync');
     const totalUserRecords = (bundle.stats.clients || 0) + (bundle.stats.statementRecords || 0) + (bundle.stats.slipRecords || 0);
+    const hasTombstones = _hasAnyTombstones();
 
-    if (isAutoSync && totalUserRecords === 0) {
+    if (isAutoSync && totalUserRecords === 0 && !hasTombstones) {
       console.log('ℹ️ Auto-backup skipped: local workspace has no user records (protecting cloud backups).');
-      return { skipped: true, reason: 'Empty workspace on auto-sync' };
+      return { skipped: true, reason: 'Empty workspace on auto-sync', mergedFromCloud };
     }
 
     const record = {
@@ -429,11 +544,16 @@ const SupabaseSync = (() => {
       throw new Error(error.message || 'Failed to upload backup to Supabase.');
     }
 
-    saveConfig({ lastSyncAt: Date.now() });
+    _saveSyncMeta({
+      lastSyncAt: Date.now(),
+      lastCloudSnapshotId: data?.id || null,
+      lastCloudCreatedAt: data?.created_at ? new Date(data.created_at).getTime() : 0,
+    });
     if (typeof DB !== 'undefined' && DB && typeof DB.markSynced === 'function') {
-      DB.markSynced();
+      DB.markSynced(pushStartTime);
     }
-    return { success: true, backup: data, stats: bundle.stats };
+    _notifySiblingTabs('pushed');
+    return { success: true, backup: data, stats: bundle.stats, mergedFromCloud };
   }
 
   /** Detect a pre-workspace table so sync can degrade instead of failing */
@@ -457,32 +577,36 @@ const SupabaseSync = (() => {
     const table = cfg.tableName || DEFAULT_TABLE;
 
     const { data, error } = await _querySnapshots(
-      'id, label, device_id, client_count, statement_count, slip_count, created_at',
+      'id, label, device_id, client_count, statement_count, slip_count, company_count, created_at',
       10
     );
     if (error || !data || !data.length) return null;
 
     const newest = data[0];
-    const cloudTime = new Date(newest.created_at).getTime();
-    const lastSyncAt = cfg.lastSyncAt ? new Date(cfg.lastSyncAt).getTime() : 0;
-
-    if (cloudTime <= lastSyncAt) return null;            // nothing new
-    if (newest.device_id && newest.device_id === cfg.deviceId) return null; // our own echo
-
-    const scored = data.find(r =>
-      (r.client_count || 0) + (r.statement_count || 0) + (r.slip_count || 0) > 0
-    );
-    const target = scored || newest;
+    if (!_isCloudSnapshotNewer(newest, cfg)) return null;
 
     const { data: full, error: fetchErr } = await client
       .from(table)
       .select('*')
-      .eq('id', target.id)
+      .eq('id', newest.id)
       .single();
 
     if (fetchErr || !full || !full.data) return null;
 
-    _mergePayloadIntoLocalStorage(full.data);
+    _suppressAutoBackup = true;
+    try {
+      _mergePayloadIntoLocalStorage(full.data);
+      if (typeof DB !== 'undefined' && DB && typeof DB.flush === 'function') {
+        try { await DB.flush(); } catch { /* ignore */ }
+      }
+      _saveSyncMeta({
+        lastSyncAt: Date.now(),
+        lastCloudSnapshotId: full.id || newest.id,
+        lastCloudCreatedAt: full.created_at ? new Date(full.created_at).getTime() : 0,
+      });
+    } finally {
+      _suppressAutoBackup = false;
+    }
     return full;
   }
 
@@ -589,28 +713,47 @@ const SupabaseSync = (() => {
     const payload = data.data;
     const restoredKeys = [];
 
-    if (options && options.merge) {
-      // MERGE MODE: Combine local records with cloud snapshot without overwriting newer items
-      _mergePayloadIntoLocalStorage(payload);
-    } else {
-      // REPLACE MODE: Write back through the storage layer (IndexedDB-aware)
-      Object.keys(payload).forEach(key => {
-        if (key.startsWith('ssinfotech_')) {
-          const val = typeof payload[key] === 'object' ? JSON.stringify(payload[key]) : payload[key];
-          _writeKey(key, val);
-          restoredKeys.push(key);
+    // Cancel any queued debounce backup so restoring doesn't immediately overwrite cloud
+    if (_autoSyncTimer) {
+      clearTimeout(_autoSyncTimer);
+      _autoSyncTimer = null;
+    }
+
+    _suppressAutoBackup = true;
+    try {
+      if (options && options.merge) {
+        // MERGE MODE: Combine local records with cloud snapshot without overwriting newer items
+        _mergePayloadIntoLocalStorage(payload);
+      } else {
+        // REPLACE MODE: Clear missing sync keys and write back through the storage layer (IndexedDB-aware)
+        SYNC_DATA_KEYS.forEach(k => {
+          if (!(k in payload)) _removeKey(k);
+        });
+        Object.keys(payload).forEach(key => {
+          if (key.startsWith('ssinfotech_')) {
+            const val = typeof payload[key] === 'object' ? JSON.stringify(payload[key]) : payload[key];
+            _writeKey(key, val);
+            restoredKeys.push(key);
+          }
+        });
+        if (typeof DB !== 'undefined' && DB && typeof DB.markSynced === 'function') {
+          DB.markSynced();
         }
-      });
-      if (typeof DB !== 'undefined' && DB && typeof DB.markSynced === 'function') {
-        DB.markSynced();
       }
-    }
 
-    if (typeof DB !== 'undefined' && DB && typeof DB.flush === 'function') {
-      try { await DB.flush(); } catch { /* ignore */ }
-    }
+      if (typeof DB !== 'undefined' && DB && typeof DB.flush === 'function') {
+        try { await DB.flush(); } catch { /* ignore */ }
+      }
 
-    saveConfig({ lastSyncAt: Date.now() });
+      _saveSyncMeta({
+        lastSyncAt: Date.now(),
+        lastCloudSnapshotId: data.id || null,
+        lastCloudCreatedAt: data.created_at ? new Date(data.created_at).getTime() : 0,
+      });
+      _notifySiblingTabs('restored');
+    } finally {
+      _suppressAutoBackup = false;
+    }
 
     return {
       success: true,
@@ -630,95 +773,82 @@ const SupabaseSync = (() => {
 
   /**
    * Smart merge helper for combining cloud records with local records
+   * Respects deletion tombstones and updatedAt timestamps so deleted items stay deleted
+   * and newer edits from either PC win cleanly.
    */
   function _mergePayloadIntoLocalStorage(payload) {
-    // 1. Clients
-    if (payload.ssinfotech_clients && Array.isArray(payload.ssinfotech_clients)) {
-      const localClients = (_readJSON('ssinfotech_clients') || []);
-      const clientMap = new Map();
-      localClients.forEach(c => {
-        const k = c.id || (c.pan ? `${c.pan}_${c.ay}` : null);
-        if (k) clientMap.set(k, c);
+    const TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+    const cutoff = Date.now() - TOMBSTONE_TTL_MS;
+
+    // 0. Merge Deletion Tombstones first
+    const localTombs = (_readJSON('ssinfotech_deleted_tombstones') || {});
+    const cloudTombs = (payload.ssinfotech_deleted_tombstones && typeof payload.ssinfotech_deleted_tombstones === 'object')
+      ? payload.ssinfotech_deleted_tombstones
+      : {};
+    const mergedTombs = { clients: {}, statements: {}, slips: {}, companies: {} };
+
+    ['clients', 'statements', 'slips', 'companies'].forEach(bucket => {
+      const lMap = localTombs[bucket] || {};
+      const cMap = cloudTombs[bucket] || {};
+      const allIds = new Set([...Object.keys(lMap), ...Object.keys(cMap)]);
+      allIds.forEach(id => {
+        const ts = Math.max(lMap[id] || 0, cMap[id] || 0);
+        if (ts >= cutoff) mergedTombs[bucket][id] = ts;
       });
-      payload.ssinfotech_clients.forEach(c => {
-        const k = c.id || (c.pan ? `${c.pan}_${c.ay}` : null);
+    });
+
+    const mergeCollection = (storageKey, tombBucket, getKey) => {
+      const cloudArr = payload[storageKey];
+      if (!Array.isArray(cloudArr)) return;
+      const localArr = (_readJSON(storageKey) || []);
+      const tombMap = mergedTombs[tombBucket] || {};
+      const itemMap = new Map();
+
+      const applyItem = (item) => {
+        if (!item) return;
+        const k = getKey(item);
         if (!k) return;
-        if (!clientMap.has(k)) {
-          clientMap.set(k, c);
+        const itemTime = item.updatedAt || item.createdAt || 0;
+        const tombTime = item.id ? (tombMap[String(item.id)] || 0) : 0;
+        // If deleted more recently than last edit, skip this record
+        if (tombTime && tombTime >= itemTime) return;
+
+        if (!itemMap.has(k)) {
+          itemMap.set(k, item);
         } else {
-          const existing = clientMap.get(k);
-          if ((c.updatedAt || 0) > (existing.updatedAt || 0)) {
-            clientMap.set(k, { ...existing, ...c });
+          const existing = itemMap.get(k);
+          const existingTime = existing.updatedAt || existing.createdAt || 0;
+          if (itemTime > existingTime) {
+            itemMap.set(k, { ...existing, ...item });
           }
         }
-      });
-      _writeKey('ssinfotech_clients', JSON.stringify(Array.from(clientMap.values())));
-    }
+      };
+
+      localArr.forEach(applyItem);
+      cloudArr.forEach(applyItem);
+      _writeKey(storageKey, JSON.stringify(Array.from(itemMap.values())));
+    };
+
+    // 1. Clients
+    mergeCollection('ssinfotech_clients', 'clients', c => c.id || (c.pan ? `${c.pan}_${c.ay}` : null));
 
     // 2. Statements
-    if (payload.ssinfotech_statement_records && Array.isArray(payload.ssinfotech_statement_records)) {
-      const localStmts = (_readJSON('ssinfotech_statement_records') || []);
-      const stmtMap = new Map();
-      localStmts.forEach(s => stmtMap.set(s.id || s.accountNo, s));
-      payload.ssinfotech_statement_records.forEach(s => {
-        const k = s.id || s.accountNo;
-        if (!k) return;
-        if (!stmtMap.has(k)) {
-          stmtMap.set(k, s);
-        } else {
-          const existing = stmtMap.get(k);
-          if ((s.updatedAt || 0) > (existing.updatedAt || 0)) {
-            stmtMap.set(k, { ...existing, ...s });
-          }
-        }
-      });
-      _writeKey('ssinfotech_statement_records', JSON.stringify(Array.from(stmtMap.values())));
-    }
+    mergeCollection('ssinfotech_statement_records', 'statements', s => s.id || s.accountNo);
 
     // 3. Salary Slip records
-    if (payload.ssinfotech_slip_records && Array.isArray(payload.ssinfotech_slip_records)) {
-      const localSlips = (_readJSON('ssinfotech_slip_records') || []);
-      const slipMap = new Map();
-      localSlips.forEach(s => slipMap.set(s.id || `${s.employeeId}_${s.month}_${s.year}`, s));
-      payload.ssinfotech_slip_records.forEach(s => {
-        const k = s.id || `${s.employeeId}_${s.month}_${s.year}`;
-        if (!k) return;
-        if (!slipMap.has(k)) {
-          slipMap.set(k, s);
-        } else {
-          const existing = slipMap.get(k);
-          if ((s.updatedAt || 0) > (existing.updatedAt || 0)) {
-            slipMap.set(k, { ...existing, ...s });
-          }
-        }
-      });
-      _writeKey('ssinfotech_slip_records', JSON.stringify(Array.from(slipMap.values())));
-    }
+    mergeCollection('ssinfotech_slip_records', 'slips', s => s.id || `${s.employeeId}_${s.month}_${s.year}`);
 
     // 4. Companies
-    if (payload.ssinfotech_slip_companies && Array.isArray(payload.ssinfotech_slip_companies)) {
-      const localComps = (_readJSON('ssinfotech_slip_companies') || []);
-      const compMap = new Map();
-      localComps.forEach(c => compMap.set(c.id || c.name, c));
-      payload.ssinfotech_slip_companies.forEach(c => {
-        const k = c.id || c.name;
-        if (!k) return;
-        if (!compMap.has(k)) {
-          compMap.set(k, c);
-        } else {
-          const existing = compMap.get(k);
-          if ((c.updatedAt || 0) > (existing.updatedAt || 0)) {
-            compMap.set(k, { ...existing, ...c });
-          }
-        }
-      });
-      _writeKey('ssinfotech_slip_companies', JSON.stringify(Array.from(compMap.values())));
-    }
+    mergeCollection('ssinfotech_slip_companies', 'companies', c => c.id || c.name);
+
+    // Save merged tombstones
+    _writeKey('ssinfotech_deleted_tombstones', JSON.stringify(mergedTombs));
 
     // 5. Admin Masters (Deductors, Banks, Nature Codes, AYs, Company Info)
     if (payload.ssinfotech_admin && typeof payload.ssinfotech_admin === 'object') {
       const localAdmin = (_readJSON('ssinfotech_admin') || {});
       const pAdmin = payload.ssinfotech_admin;
+      const cloudNewer = (pAdmin.updatedAt || 0) > (localAdmin.updatedAt || 0);
 
       // Merge deductors
       if (Array.isArray(pAdmin.deductors)) {
@@ -727,7 +857,7 @@ const SupabaseSync = (() => {
         curDeds.forEach(d => tanMap.set(d.tan || d.name, d));
         pAdmin.deductors.forEach(d => {
           const k = d.tan || d.name;
-          if (!tanMap.has(k)) tanMap.set(k, d);
+          if (!tanMap.has(k) || cloudNewer) tanMap.set(k, d);
         });
         localAdmin.deductors = Array.from(tanMap.values());
       }
@@ -739,7 +869,7 @@ const SupabaseSync = (() => {
         curBanks.forEach(b => bankMap.set((typeof b === 'string' ? b : b.name || '').toUpperCase(), b));
         pAdmin.bankConfigs.forEach(b => {
           const name = (typeof b === 'string' ? b : b.name || '').toUpperCase();
-          if (name && !bankMap.has(name)) bankMap.set(name, b);
+          if (name && (!bankMap.has(name) || cloudNewer)) bankMap.set(name, b);
         });
         localAdmin.bankConfigs = Array.from(bankMap.values());
       }
@@ -757,7 +887,7 @@ const SupabaseSync = (() => {
         pAdmin.natureCodes.forEach(c => {
           if (c) {
             const k = (c.nature || '') + '|' + (c.code || '');
-            if (!codeMap.has(k)) codeMap.set(k, c);
+            if (!codeMap.has(k) || cloudNewer) codeMap.set(k, c);
           }
         });
         localAdmin.natureCodes = Array.from(codeMap.values());
@@ -770,16 +900,14 @@ const SupabaseSync = (() => {
         localAdmin.customAYs = Array.from(curAYs);
       }
 
-      // Company info (preserve local if existing, adopt cloud if missing)
-      if (!localAdmin.company && pAdmin.company) localAdmin.company = pAdmin.company;
-      if (!localAdmin.footer && pAdmin.footer) localAdmin.footer = pAdmin.footer;
-      if (!localAdmin.signatory && pAdmin.signatory) localAdmin.signatory = pAdmin.signatory;
-      if (localAdmin.profitPct === undefined && pAdmin.profitPct !== undefined) localAdmin.profitPct = pAdmin.profitPct;
-      if (localAdmin.intMin === undefined && pAdmin.intMin !== undefined) localAdmin.intMin = pAdmin.intMin;
-      if (localAdmin.intMax === undefined && pAdmin.intMax !== undefined) localAdmin.intMax = pAdmin.intMax;
-      if (localAdmin.rate194H === undefined && pAdmin.rate194H !== undefined) localAdmin.rate194H = pAdmin.rate194H;
-      if (localAdmin.rate194C === undefined && pAdmin.rate194C !== undefined) localAdmin.rate194C = pAdmin.rate194C;
-      if (localAdmin.rate194NF === undefined && pAdmin.rate194NF !== undefined) localAdmin.rate194NF = pAdmin.rate194NF;
+      // Scalar Admin settings: adopt cloud if cloud is newer or local is missing
+      const scalarKeys = ['company', 'footer', 'signatory', 'profitPct', 'intMin', 'intMax', 'rate194H', 'rate194C', 'rate194NF'];
+      scalarKeys.forEach(sk => {
+        if (pAdmin[sk] !== undefined && pAdmin[sk] !== '' && (localAdmin[sk] === undefined || localAdmin[sk] === '' || cloudNewer)) {
+          localAdmin[sk] = pAdmin[sk];
+        }
+      });
+      localAdmin.updatedAt = Math.max(localAdmin.updatedAt || 0, pAdmin.updatedAt || 0);
 
       _writeKey('ssinfotech_admin', JSON.stringify(localAdmin));
     }
@@ -787,8 +915,9 @@ const SupabaseSync = (() => {
 
   /**
    * Automatic startup check for new devices or cloud updates.
-   * If local storage is empty, automatically restores the latest cloud backup safely with merge.
-   * If local storage is not empty, checks if cloud has a newer snapshot.
+   * - Fresh device: automatically restores the latest valid cloud backup.
+   * - Existing device with newer peer snapshot: replaces if clean, or merges + pushes if both edited.
+   * - Existing device with pending local edits (offline/pre-close): pushes pending edits automatically.
    */
   async function checkStartupSync() {
     const client = getClient();
@@ -799,49 +928,80 @@ const SupabaseSync = (() => {
       : (((DB && DB.readKey && DB.readKey('ssinfotech_clients')) || localStorage.getItem('ssinfotech_clients') || '[]').length <= 2);
 
     try {
-      const latestValid = await getLatestValidBackup();
-      if (!latestValid) {
+      const { data: snapshots, error } = await _querySnapshots(
+        'id, label, device_id, client_count, statement_count, slip_count, company_count, created_at',
+        10
+      );
+      if (error) throw new Error(error.message || 'Failed to query cloud snapshots.');
+
+      if (!snapshots || !snapshots.length) {
+        // Fresh cloud with local unpushed records? Push them if auto-sync enabled
+        const hasPending = (typeof DB !== 'undefined' && DB.getLastMutationTime) ? DB.getLastMutationTime() > 0 : false;
+        if (!isLocalEmpty && hasPending && isAutoSyncEnabled()) {
+          await pushBackup('Startup Sync', true, { mergeFirst: false });
+        }
+        if (isRealtimeEnabled()) startRealtimeSync();
         return { status: 'no_backups' };
       }
 
-      const totalCloudRecords = (latestValid.client_count || 0) + (latestValid.statement_count || 0) + (latestValid.slip_count || 0);
-
-      // Case 1: Fresh device / empty workspace, and cloud has data -> Auto Restore cleanly!
-      if (isLocalEmpty && totalCloudRecords > 0) {
-        console.log('🔄 Fresh device detected with empty storage. Auto-restoring cloud snapshot:', latestValid.id);
-        const restoreRes = await restoreBackup(latestValid.id, { merge: false });
+      // Case 1: Fresh device / empty workspace -> find latest non-empty backup and restore cleanly
+      if (isLocalEmpty) {
+        const latestValid = snapshots.find(b =>
+          (b.client_count > 0) || (b.statement_count > 0) || (b.slip_count > 0) || (b.company_count > 2)
+        ) || snapshots[0];
+        const totalCloudRecords = (latestValid.client_count || 0) + (latestValid.statement_count || 0) + (latestValid.slip_count || 0);
+        if (totalCloudRecords > 0 || (latestValid.company_count || 0) > 2) {
+          console.log('🔄 Fresh device detected with empty storage. Auto-restoring cloud snapshot:', latestValid.id);
+          const restoreRes = await restoreBackup(latestValid.id, { merge: false });
+          if (isRealtimeEnabled()) startRealtimeSync();
+          return {
+            status: 'auto_restored',
+            backup: latestValid,
+            stats: restoreRes.stats,
+          };
+        }
         if (isRealtimeEnabled()) startRealtimeSync();
-        return {
-          status: 'auto_restored',
-          backup: latestValid,
-          stats: restoreRes.stats,
-        };
+        return { status: 'no_backups' };
       }
 
-      // Case 2: Device already has data. Check if cloud has newer peer snapshot
-      // so opening the app on device B picks up device A's work immediately.
+      // Case 2: Device already has data. Check newest snapshot from peer (immune to clock skew)
       const cfg = getConfig();
-      const lastSyncAt = cfg.lastSyncAt ? new Date(cfg.lastSyncAt).getTime() : 0;
-      const cloudTime = new Date(latestValid.created_at).getTime();
+      const newest = snapshots[0];
+      const lastMutation = (typeof DB !== 'undefined' && DB.getLastMutationTime) ? DB.getLastMutationTime() : 0;
+      const hasUnpushedLocal = lastMutation > 0;
 
-      if (cloudTime > lastSyncAt && latestValid.device_id !== cfg.deviceId && totalCloudRecords > 0) {
-        // If local device has NOT made any unpushed edits since last sync,
-        // cleanly replace local storage so additions, edits and deletions from PC 1 are 100% mirrored.
-        const lastMutation = (typeof DB !== 'undefined' && DB.getLastMutationTime) ? DB.getLastMutationTime() : 0;
-        const hasUnpushedLocal = lastMutation > lastSyncAt;
+      if (_isCloudSnapshotNewer(newest, cfg)) {
+        console.log(`🔄 Newer peer snapshot found (unpushed local changes: ${hasUnpushedLocal}). Syncing:`, newest.id);
+        const restoreRes = await restoreBackup(newest.id, { merge: hasUnpushedLocal });
 
-        console.log(`🔄 Newer peer snapshot found (unpushed local changes: ${hasUnpushedLocal}). Syncing:`, latestValid.id);
-        const restoreRes = await restoreBackup(latestValid.id, { merge: hasUnpushedLocal });
+        // If both devices edited offline, publish the merged copy so PC1 gets PC2's edits too
+        if (hasUnpushedLocal && isAutoSyncEnabled()) {
+          try {
+            await pushBackup('Auto Sync (Merged)', true, { mergeFirst: false });
+          } catch (e) { /* non-fatal */ }
+        }
+
         if (isRealtimeEnabled()) startRealtimeSync();
         return {
           status: hasUnpushedLocal ? 'auto_merged' : 'auto_restored',
-          backup: latestValid,
+          backup: newest,
           stats: restoreRes.stats,
         };
       }
 
+      // Case 3: No newer peer snapshot, but this device has unpushed local edits (e.g. offline or closed before 2s debounce)
+      if (hasUnpushedLocal && isAutoSyncEnabled()) {
+        try {
+          const pushRes = await pushBackup('Startup Pending Sync', true, { mergeFirst: false });
+          if (isRealtimeEnabled()) startRealtimeSync();
+          return { status: 'synced', backup: pushRes?.backup || newest, pushedPending: true };
+        } catch (e) {
+          console.warn('Pending startup push deferred:', e.message);
+        }
+      }
+
       if (isRealtimeEnabled()) startRealtimeSync();
-      return { status: 'synced', backup: latestValid };
+      return { status: 'synced', backup: newest };
     } catch (e) {
       console.warn('Startup cloud check error:', e);
       return { status: 'error', message: e.message };
@@ -952,13 +1112,13 @@ END $$;
   let _lastVisibilitySyncCheck = 0;
   function _bindVisibilitySync() {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
-    const triggerIfStale = () => {
+    const triggerIfStale = (force = false) => {
       if (!isAutoSyncEnabled() && !isRealtimeEnabled()) return;
       const now = Date.now();
-      if (now - _lastVisibilitySyncCheck < 20000) return; // at most once per 20 seconds
+      if (!force && now - _lastVisibilitySyncCheck < 20000) return; // at most once per 20 seconds
       _lastVisibilitySyncCheck = now;
       checkStartupSync().then(res => {
-        if (res && (res.status === 'auto_restored' || res.status === 'auto_merged')) {
+        if (res && (res.status === 'auto_restored' || res.status === 'auto_merged' || res.pushedPending)) {
           if (typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('supabase:visibility-synced', { detail: res }));
           }
@@ -967,9 +1127,31 @@ END $$;
     };
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') triggerIfStale();
+      if (document.visibilityState === 'visible') triggerIfStale(false);
     });
-    window.addEventListener('focus', triggerIfStale);
+    window.addEventListener('focus', () => triggerIfStale(false));
+
+    // Reconnect Realtime & sync pending offline edits when network returns
+    window.addEventListener('online', () => {
+      if (isRealtimeEnabled() && (_realtimeStatus === 'error' || _realtimeStatus === 'closed' || _realtimeStatus === 'idle')) {
+        startRealtimeSync();
+      }
+      triggerIfStale(true);
+    });
+
+    // Multi-tab sync on the same PC (reload IndexedDB cache when sibling tab updates)
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        if (!_broadcastChannel) _broadcastChannel = new BroadcastChannel('ssinfotech_sync');
+        if (typeof _broadcastChannel.unref === 'function') _broadcastChannel.unref();
+        _broadcastChannel.onmessage = async () => {
+          if (typeof IDBStore !== 'undefined' && typeof IDBStore.reload === 'function') {
+            await IDBStore.reload();
+          }
+          window.dispatchEvent(new CustomEvent('supabase:visibility-synced', { detail: { status: 'tab_synced' } }));
+        };
+      }
+    } catch { /* ignore */ }
   }
 
   // Bind visibility & focus auto-refresh on startup

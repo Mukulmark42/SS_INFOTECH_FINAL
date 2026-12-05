@@ -300,8 +300,21 @@ const IDBStore = (() => {
     }
   }
 
+  async function reload() {
+    if (!available() || !_db || _dirty.size > 0) return false;
+    try {
+      const rows = await _readAllRows();
+      _mem.clear();
+      rows.forEach(row => _mem.set(row.key, row.value));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   return {
     init,
+    reload,
     available,
     isReady,
     has,
