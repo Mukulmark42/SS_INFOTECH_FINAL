@@ -51,11 +51,14 @@ CREATE POLICY "Allow anon all on ssinfotech_backups"
     USING (true)
     WITH CHECK (true);
 
--- 4. Retention — keep the newest 100 snapshots per workspace.
---    Append-only history means an accidental wipe is recoverable by
---    restoring an older revision; this keeps storage bounded.
+-- 4. Retention — keep the newest 50 snapshots per workspace (pruned in small batches
+--    so inserts stay fast and never hit statement timeout).
 CREATE OR REPLACE FUNCTION public.ssinfotech_backups_prune()
-RETURNS trigger AS $$
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET statement_timeout = '15s'
+AS $$
 BEGIN
     DELETE FROM public.ssinfotech_backups
     WHERE id IN (
@@ -63,11 +66,12 @@ BEGIN
         FROM public.ssinfotech_backups
         WHERE workspace_id = NEW.workspace_id
         ORDER BY created_at DESC
-        OFFSET 100
+        OFFSET 50
+        LIMIT 10
     );
     RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
 
 DROP TRIGGER IF EXISTS trg_ssinfotech_backups_prune ON public.ssinfotech_backups;
 CREATE TRIGGER trg_ssinfotech_backups_prune
@@ -75,7 +79,16 @@ CREATE TRIGGER trg_ssinfotech_backups_prune
     FOR EACH ROW EXECUTE FUNCTION public.ssinfotech_backups_prune();
 
 -- 5. Realtime replication for instant multi-device live sync
-ALTER TABLE public.ssinfotech_backups REPLICA IDENTITY FULL;
+--    Use DEFAULT replica identity (not FULL) so prune deletes do not WAL-log multi-MB JSONB.
+ALTER TABLE public.ssinfotech_backups REPLICA IDENTITY DEFAULT;
+
+-- 5b. Safe role timeout bump where permitted
+DO $$
+BEGIN
+    EXECUTE 'ALTER ROLE anon SET statement_timeout = ''30s''';
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;
 
 DO $$
 BEGIN

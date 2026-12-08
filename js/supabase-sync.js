@@ -39,6 +39,7 @@ const SupabaseSync = (() => {
   let _incomingSyncTimer = null;
   let _workspaceColumnMissing = false;
   let _broadcastChannel = null;
+  const TAB_ID = 'tab_' + Math.random().toString(36).slice(2, 9);
 
   function _getOrCreateDeviceId() {
     let id = localStorage.getItem('ssinfotech_device_id');
@@ -96,13 +97,24 @@ const SupabaseSync = (() => {
     return cloudTime > Math.max(0, lastLocal - 5 * 60 * 1000);
   }
 
-  function _notifySiblingTabs(type = 'synced') {
+  function notifySiblingTabs(type = 'synced', detail = null) {
     try {
       if (typeof BroadcastChannel !== 'undefined') {
-        if (!_broadcastChannel) _broadcastChannel = new BroadcastChannel('ssinfotech_sync');
-        _broadcastChannel.postMessage({ type, at: Date.now() });
+        if (!_broadcastChannel) {
+          _broadcastChannel = new BroadcastChannel('ssinfotech_sync');
+          if (typeof _broadcastChannel.unref === 'function') _broadcastChannel.unref();
+        }
+        _broadcastChannel.postMessage({ type, tabId: TAB_ID, at: Date.now(), ...(detail || {}) });
       }
     } catch { /* ignore */ }
+  }
+
+  function _notifySiblingTabs(type = 'synced', detail = null) {
+    notifySiblingTabs(type, detail);
+  }
+
+  function getTabId() {
+    return TAB_ID;
   }
 
   function getWorkspaceId() {
@@ -419,7 +431,140 @@ const SupabaseSync = (() => {
     'ssinfotech_slip_records',
     'ssinfotech_statement_records',
     'ssinfotech_deleted_tombstones',
+    'ssinfotech_workspace_draft',
   ];
+
+  /**
+   * Compact cloud payload before uploading to Supabase so Postgres never hits statement timeout:
+   * - Strips built-in BankLogos SVG data URLs (already embedded locally in js/bank-logos.js)
+   * - Deduplicates repeated companyLogo blobs across individual slip records
+   * - Caps bulky transaction previews in cloud workspace draft
+   */
+  function _compactPayloadForCloud(rawPayload) {
+    if (!rawPayload || typeof rawPayload !== 'object') return rawPayload;
+    let payload;
+    try { payload = JSON.parse(JSON.stringify(rawPayload)); } catch { return rawPayload; }
+
+    const hasBankLogos = (typeof BankLogos !== 'undefined' && typeof BankLogos.getLogo === 'function');
+    const isBuiltInBankLogo = (bankName, logoData) => {
+      if (!hasBankLogos || !bankName || !logoData) return false;
+      const builtIn = BankLogos.getLogo(bankName);
+      return !!(builtIn && builtIn === logoData);
+    };
+
+    // 1. Strip built-in SVG logos from Admin bankConfigs
+    if (payload.ssinfotech_admin && Array.isArray(payload.ssinfotech_admin.bankConfigs)) {
+      payload.ssinfotech_admin.bankConfigs = payload.ssinfotech_admin.bankConfigs.map(b => {
+        if (b && typeof b === 'object' && b.logoData && isBuiltInBankLogo(b.name, b.logoData)) {
+          const copy = { ...b };
+          delete copy.logoData;
+          return copy;
+        }
+        return b;
+      });
+    }
+
+    // 2. Strip built-in SVG logos from saved bank statements
+    if (Array.isArray(payload.ssinfotech_statement_records)) {
+      payload.ssinfotech_statement_records = payload.ssinfotech_statement_records.map(r => {
+        if (r && r.bankLogo && isBuiltInBankLogo(r.bankName, r.bankLogo)) {
+          const copy = { ...r };
+          delete copy.bankLogo;
+          return copy;
+        }
+        return r;
+      });
+    }
+
+    // 3. Deduplicate companyLogo across salary slip records (stored once in ssinfotech_slip_companies)
+    if (Array.isArray(payload.ssinfotech_slip_records) && Array.isArray(payload.ssinfotech_slip_companies)) {
+      const logoById = new Map();
+      const logoByName = new Map();
+      payload.ssinfotech_slip_companies.forEach(c => {
+        if (c && c.logoData) {
+          if (c.id) logoById.set(c.id, c.logoData);
+          if (c.name) logoByName.set(String(c.name).trim().toUpperCase(), c.logoData);
+        }
+      });
+      payload.ssinfotech_slip_records = payload.ssinfotech_slip_records.map(r => {
+        if (!r || !r.companyLogo) return r;
+        const compLogo = (r.companyId && logoById.get(r.companyId)) ||
+          (r.companyName && logoByName.get(String(r.companyName).trim().toUpperCase()));
+        if (compLogo && compLogo === r.companyLogo) {
+          const copy = { ...r };
+          delete copy.companyLogo;
+          return copy;
+        }
+        return r;
+      });
+    }
+
+    // 4. Trim bulky logos / oversized transaction rows inside cloud workspace draft
+    if (payload.ssinfotech_workspace_draft && typeof payload.ssinfotech_workspace_draft === 'object') {
+      const d = payload.ssinfotech_workspace_draft;
+      if (d.bankStatement && typeof d.bankStatement === 'object') {
+        const st = d.bankStatement;
+        const bizName = st.fields?.['bs-bank'] || '';
+        const salName = st.fields?.['bss-bank'] || '';
+        if (st.bizLogoData && isBuiltInBankLogo(bizName, st.bizLogoData)) delete st.bizLogoData;
+        if (st.salLogoData && isBuiltInBankLogo(salName, st.salLogoData)) delete st.salLogoData;
+        try {
+          if (JSON.stringify(d).length > 48 * 1024) {
+            delete st.bizTx;
+            delete st.salTx;
+          }
+        } catch { /* ignore */ }
+      }
+    }
+
+    return payload;
+  }
+
+  /**
+   * Re-hydrate stripped logos when restoring/merging a compact cloud snapshot
+   */
+  function _hydrateRestoredPayload(rawPayload) {
+    if (!rawPayload || typeof rawPayload !== 'object') return rawPayload;
+    let payload;
+    try { payload = JSON.parse(JSON.stringify(rawPayload)); } catch { return rawPayload; }
+
+    const hasBankLogos = (typeof BankLogos !== 'undefined' && typeof BankLogos.getLogo === 'function');
+
+    if (hasBankLogos && Array.isArray(payload.ssinfotech_statement_records)) {
+      payload.ssinfotech_statement_records.forEach(r => {
+        if (r && !r.bankLogo && r.bankName) {
+          const builtIn = BankLogos.getLogo(r.bankName);
+          if (builtIn) r.bankLogo = builtIn;
+        }
+      });
+    }
+
+    if (Array.isArray(payload.ssinfotech_slip_records) && Array.isArray(payload.ssinfotech_slip_companies)) {
+      const logoById = new Map();
+      const logoByName = new Map();
+      payload.ssinfotech_slip_companies.forEach(c => {
+        if (c && c.logoData) {
+          if (c.id) logoById.set(c.id, c.logoData);
+          if (c.name) logoByName.set(String(c.name).trim().toUpperCase(), c.logoData);
+        }
+      });
+      payload.ssinfotech_slip_records.forEach(r => {
+        if (r && !r.companyLogo) {
+          const compLogo = (r.companyId && logoById.get(r.companyId)) ||
+            (r.companyName && logoByName.get(String(r.companyName).trim().toUpperCase()));
+          if (compLogo) r.companyLogo = compLogo;
+        }
+      });
+    }
+
+    return payload;
+  }
+
+  function _isStatementTimeoutError(error) {
+    if (!error) return false;
+    const msg = (error.message || '').toLowerCase();
+    return error.code === '57014' || msg.includes('statement timeout') || msg.includes('canceling statement');
+  }
 
   /**
    * Collect all application data keys for cloud backup
@@ -503,6 +648,8 @@ const SupabaseSync = (() => {
       return { skipped: true, reason: 'Empty workspace on auto-sync', mergedFromCloud };
     }
 
+    const compactPayload = _compactPayloadForCloud(bundle.payload);
+
     const record = {
       label: label,
       device_id: cfg.deviceId,
@@ -511,28 +658,37 @@ const SupabaseSync = (() => {
       statement_count: bundle.stats.statementRecords,
       slip_count: bundle.stats.slipRecords,
       company_count: bundle.stats.slipCompanies,
-      data: bundle.payload,
+      data: compactPayload,
       created_at: new Date().toISOString(),
     };
 
     const table = cfg.tableName || DEFAULT_TABLE;
-    let res = await client
-      .from(table)
-      .insert([record])
-      .select('id, label, created_at')
-      .single();
-
-    // Graceful degradation: a table created before the workspace column
-    // existed must not break sync. Retry once without it.
-    if (res.error && _isMissingWorkspaceColumn(res.error)) {
-      _workspaceColumnMissing = true;
-      const fallback = { ...record };
-      delete fallback.workspace_id;
-      res = await client
+    const insertRecord = async (rec) => {
+      let attempt = await client
         .from(table)
-        .insert([fallback])
+        .insert([rec])
         .select('id, label, created_at')
         .single();
+      if (attempt.error && _isMissingWorkspaceColumn(attempt.error)) {
+        _workspaceColumnMissing = true;
+        const fallback = { ...rec };
+        delete fallback.workspace_id;
+        attempt = await client
+          .from(table)
+          .insert([fallback])
+          .select('id, label, created_at')
+          .single();
+      }
+      return attempt;
+    };
+
+    let res = await insertRecord(record);
+
+    // Resilience: if Postgres timed out on a large payload with draft included, retry once without draft
+    if (res.error && _isStatementTimeoutError(res.error) && compactPayload && compactPayload.ssinfotech_workspace_draft) {
+      const slimData = { ...compactPayload };
+      delete slimData.ssinfotech_workspace_draft;
+      res = await insertRecord({ ...record, data: slimData });
     }
 
     const { data, error } = res;
@@ -540,6 +696,11 @@ const SupabaseSync = (() => {
     if (error) {
       if (error.code === '42P01' || error.message?.includes('does not exist')) {
         throw new Error(`Table "${table}" does not exist. Please run the SQL Setup Script in Supabase.`);
+      }
+      if (_isStatementTimeoutError(error)) {
+        throw new Error(
+          'Supabase timed out saving snapshot (statement timeout). Open Admin -> Supabase Cloud -> "SQL Setup", copy the updated script, and run it in Supabase SQL Editor to optimize the table trigger & replica identity.'
+        );
       }
       throw new Error(error.message || 'Failed to upload backup to Supabase.');
     }
@@ -595,7 +756,7 @@ const SupabaseSync = (() => {
 
     _suppressAutoBackup = true;
     try {
-      _mergePayloadIntoLocalStorage(full.data);
+      _mergePayloadIntoLocalStorage(_hydrateRestoredPayload(full.data));
       if (typeof DB !== 'undefined' && DB && typeof DB.flush === 'function') {
         try { await DB.flush(); } catch { /* ignore */ }
       }
@@ -710,7 +871,7 @@ const SupabaseSync = (() => {
     if (error) throw new Error(error.message || 'Failed to download cloud backup.');
     if (!data || !data.data) throw new Error('Backup data payload is empty or invalid.');
 
-    const payload = data.data;
+    const payload = _hydrateRestoredPayload(data.data);
     const restoredKeys = [];
 
     // Cancel any queued debounce backup so restoring doesn't immediately overwrite cloud
@@ -911,6 +1072,15 @@ const SupabaseSync = (() => {
 
       _writeKey('ssinfotech_admin', JSON.stringify(localAdmin));
     }
+
+    // 6. Live Workspace Draft (keep whichever draft is newer by updatedAt)
+    if (payload.ssinfotech_workspace_draft && typeof payload.ssinfotech_workspace_draft === 'object') {
+      const localDraft = _readJSON('ssinfotech_workspace_draft');
+      const cloudDraft = payload.ssinfotech_workspace_draft;
+      if (!localDraft || (cloudDraft.updatedAt || 0) > (localDraft.updatedAt || 0)) {
+        _writeKey('ssinfotech_workspace_draft', JSON.stringify(cloudDraft));
+      }
+    }
   }
 
   /**
@@ -1075,28 +1245,33 @@ TO anon
 USING (true) 
 WITH CHECK (true);
 
--- 5. Retention: keep the newest 100 snapshots per workspace
+-- 5. Retention: keep the newest 50 snapshots per workspace (pruned in small batches)
 CREATE OR REPLACE FUNCTION public.${tbl}_prune()
-RETURNS trigger AS $$
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET statement_timeout = '15s'
+AS $$
 BEGIN
   DELETE FROM public.${tbl}
   WHERE id IN (
     SELECT id FROM public.${tbl}
     WHERE workspace_id = NEW.workspace_id
     ORDER BY created_at DESC
-    OFFSET 100
+    OFFSET 50
+    LIMIT 10
   );
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
 
 DROP TRIGGER IF EXISTS trg_${tbl}_prune ON public.${tbl};
 CREATE TRIGGER trg_${tbl}_prune
 AFTER INSERT ON public.${tbl}
 FOR EACH ROW EXECUTE FUNCTION public.${tbl}_prune();
 
--- 6. Enable Realtime Replication for instant multi-device live sync
-ALTER TABLE public.${tbl} REPLICA IDENTITY FULL;
+-- 6. Enable Realtime Replication (use DEFAULT identity so deletes never WAL-log large JSONB)
+ALTER TABLE public.${tbl} REPLICA IDENTITY DEFAULT;
 DO $$
 BEGIN
   IF NOT EXISTS (
@@ -1105,6 +1280,12 @@ BEGIN
   ) THEN
     ALTER PUBLICATION supabase_realtime ADD TABLE public.${tbl};
   END IF;
+END $$;
+DO $$
+BEGIN
+  EXECUTE 'ALTER ROLE anon SET statement_timeout = ''30s''';
+EXCEPTION WHEN OTHERS THEN
+  NULL;
 END $$;
 `;
   }
@@ -1139,19 +1320,43 @@ END $$;
       triggerIfStale(true);
     });
 
-    // Multi-tab sync on the same PC (reload IndexedDB cache when sibling tab updates)
+    // Multi-tab sync on the same PC (reload IndexedDB cache when sibling tab updates DB or Draft)
+    let _lastCrossTabHandle = 0;
+    const handleSiblingMessage = async (msg) => {
+      if (!msg || (msg.tabId && msg.tabId === TAB_ID)) return;
+      const now = Date.now();
+      if (msg.at && msg.at <= _lastCrossTabHandle) return;
+      _lastCrossTabHandle = msg.at || now;
+
+      if (typeof IDBStore !== 'undefined' && typeof IDBStore.reload === 'function') {
+        await IDBStore.reload();
+      }
+      if (msg.type === 'draft_updated') {
+        window.dispatchEvent(new CustomEvent('supabase:draft-synced', { detail: msg }));
+      } else {
+        window.dispatchEvent(new CustomEvent('supabase:visibility-synced', { detail: { status: 'tab_synced', type: msg.type } }));
+      }
+    };
+
     try {
       if (typeof BroadcastChannel !== 'undefined') {
         if (!_broadcastChannel) _broadcastChannel = new BroadcastChannel('ssinfotech_sync');
         if (typeof _broadcastChannel.unref === 'function') _broadcastChannel.unref();
-        _broadcastChannel.onmessage = async () => {
-          if (typeof IDBStore !== 'undefined' && typeof IDBStore.reload === 'function') {
-            await IDBStore.reload();
-          }
-          window.dispatchEvent(new CustomEvent('supabase:visibility-synced', { detail: { status: 'tab_synced' } }));
-        };
+        _broadcastChannel.onmessage = (ev) => handleSiblingMessage(ev?.data);
       }
     } catch { /* ignore */ }
+
+    window.addEventListener('storage', (ev) => {
+      if (!ev || !ev.newValue) return;
+      if (ev.key === 'ssinfotech_sync_pulse' || ev.key === 'ssinfotech_draft_pulse') {
+        try {
+          const parsed = JSON.parse(ev.newValue);
+          handleSiblingMessage(parsed);
+        } catch {
+          handleSiblingMessage({ type: ev.key === 'ssinfotech_draft_pulse' ? 'draft_updated' : 'local_db_updated', at: Date.now() });
+        }
+      }
+    });
   }
 
   // Bind visibility & focus auto-refresh on startup
@@ -1183,6 +1388,8 @@ END $$;
     getSqlSchema,
     collectAllData,
     checkStartupSync,
+    notifySiblingTabs,
+    getTabId,
     DEFAULT_CONFIG,
   };
 })();

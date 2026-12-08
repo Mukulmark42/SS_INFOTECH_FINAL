@@ -42,6 +42,11 @@ global.CustomEvent = class CustomEvent {
 let cloudRows = [];
 let channelCreateCount = 0;
 let channelRemoveCount = 0;
+let forceNextInsertTimeout = false;
+
+global.BankLogos = {
+  getLogo: (name) => name === 'ICICI BANK' ? 'data:image/svg+xml;base64,' + 'A'.repeat(2000) : null,
+};
 
 global.supabase = {
   createClient: () => ({
@@ -86,6 +91,10 @@ global.supabase = {
       insert: (rows) => ({
         select: () => ({
           single: async () => {
+            if (forceNextInsertTimeout) {
+              forceNextInsertTimeout = false;
+              return { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } };
+            }
             const rec = {
               ...rows[0],
               id: 'snap_' + (cloudRows.length + 1) + '_' + Math.random().toString(36).slice(2, 6),
@@ -263,6 +272,124 @@ console.log('══════════════════════�
   assert.strictEqual(DB.getLastMutationTime(), 0, 'Mutation flag cleared after pending startup push');
   assert.strictEqual(cloudRows[0].data.ssinfotech_clients[0].id, offClient.id);
   console.log('✓ Pending offline/pre-close edits automatically pushed on startup');
+
+  // 12. Immediate cross-tab DB signal & workspace draft persistence
+  localStorage.clear();
+  DB.save({ name: 'INSTANT TAB CLIENT', pan: 'INSTA1234A', ay: '2026-27' });
+  const syncPulse = localStorage.getItem('ssinfotech_sync_pulse');
+  assert.ok(syncPulse && JSON.parse(syncPulse).type === 'local_db_updated', 'DB.save emits immediate cross-tab pulse without waiting for cloud');
+  console.log('✓ DB.save emits immediate cross-tab sync pulse');
+
+  // 13. Workspace draft persistence & cloud snapshot merge by updatedAt
+  const draftLocal = {
+    version: 1,
+    tabId: 'tab_1',
+    updatedAt: 2000,
+    activePage: 'new-computation',
+    wizard: { dirty: true, currentStep: 3, formNo: 'ITR-1', fields: { 'f-name': 'RAHUL SHARMA', 'f-pan': 'ABCDE1234F' } },
+    salarySlip: { dirty: false },
+    bankStatement: { dirty: false },
+  };
+  DB.saveWorkspaceDraft(draftLocal);
+  assert.strictEqual(DB.getWorkspaceDraft().wizard.fields['f-name'], 'RAHUL SHARMA', 'Workspace draft stored cleanly');
+  const draftPulse = localStorage.getItem('ssinfotech_draft_pulse');
+  assert.ok(draftPulse && JSON.parse(draftPulse).type === 'draft_updated', 'saveWorkspaceDraft emits immediate draft pulse');
+
+  // Verify newer cloud draft wins on merge, older cloud draft does not overwrite newer local draft
+  cloudRows.unshift({
+    id: 'snap_older_draft',
+    label: 'Older Draft',
+    device_id: 'dev_other_pc',
+    workspace_id: 'public',
+    client_count: 1,
+    statement_count: 0,
+    slip_count: 0,
+    company_count: 2,
+    created_at: new Date().toISOString(),
+    data: {
+      ssinfotech_clients: DB.all(),
+      ssinfotech_workspace_draft: { version: 1, updatedAt: 1000, activePage: 'dashboard', wizard: { dirty: false } }
+    }
+  });
+  await SupabaseSync.restoreBackup('snap_older_draft', { merge: true });
+  assert.strictEqual(DB.getWorkspaceDraft().wizard.fields['f-name'], 'RAHUL SHARMA', 'Newer local draft preserved over older cloud draft');
+
+  cloudRows.unshift({
+    id: 'snap_newer_draft',
+    label: 'Newer Draft',
+    device_id: 'dev_other_pc',
+    workspace_id: 'public',
+    client_count: 1,
+    statement_count: 0,
+    slip_count: 0,
+    company_count: 2,
+    created_at: new Date().toISOString(),
+    data: {
+      ssinfotech_clients: DB.all(),
+      ssinfotech_workspace_draft: {
+        version: 1,
+        updatedAt: 5000,
+        activePage: 'salary-slip',
+        wizard: { dirty: false },
+        salarySlip: { dirty: true, currentTab: 3, fields: { 'ss-emp-name': 'PRIYA VERMA' } }
+      }
+    }
+  });
+  await SupabaseSync.restoreBackup('snap_newer_draft', { merge: true });
+  assert.strictEqual(DB.getWorkspaceDraft().activePage, 'salary-slip', 'Newer cloud draft adopted on merge');
+  assert.strictEqual(DB.getWorkspaceDraft().salarySlip.fields['ss-emp-name'], 'PRIYA VERMA');
+  console.log('✓ Workspace draft storage, cross-tab pulse & timestamp merge verified');
+
+  // 14. Payload compaction (strips redundant built-in bank logos & duplicate companyLogo) + re-hydration on restore
+  localStorage.clear();
+  cloudRows = [];
+  const fakeBuiltInLogo = BankLogos.getLogo('ICICI BANK');
+  const fakeCompanyLogo = 'data:image/png;base64,' + 'Z'.repeat(3000);
+  const compWithLogo = DB.saveSlipCompany({ name: 'MEGA CORP', logoData: fakeCompanyLogo });
+  DB.saveSlipRecord({ empName: 'EMP LOGO', companyId: compWithLogo.id, companyName: 'MEGA CORP', companyLogo: fakeCompanyLogo, netPay: 40000 });
+  DB.saveStatementRecord({ accountNo: '555666', holderName: 'BANK USER', bankName: 'ICICI BANK', bankLogo: fakeBuiltInLogo });
+  const adminCfg = DB.getAdmin();
+  adminCfg.bankConfigs = [{ name: 'ICICI BANK', logoData: fakeBuiltInLogo }];
+  DB.saveAdmin(adminCfg);
+  DB.saveWorkspaceDraft({
+    version: 1,
+    updatedAt: Date.now(),
+    activePage: 'bank-statement',
+    bankStatement: {
+      dirty: true,
+      bizLogoData: fakeBuiltInLogo,
+      fields: { 'bs-bank': 'ICICI BANK' },
+      bizTx: Array.from({ length: 120 }, (_, i) => ({ tranId: 'T' + i, description: 'A'.repeat(500) }))
+    }
+  });
+
+  // Also trigger a 57014 statement timeout on the first insert attempt to verify draft-stripped retry succeeds
+  forceNextInsertTimeout = true;
+  const compactPush = await SupabaseSync.pushBackup('Compact Test', false, { mergeFirst: false });
+  assert.strictEqual(compactPush.success, true, 'Push succeeds cleanly after statement-timeout retry without draft');
+
+  // Push once more cleanly to inspect compacted cloud payload
+  const compactPush2 = await SupabaseSync.pushBackup('Compact Payload', false, { mergeFirst: false });
+  assert.strictEqual(compactPush2.success, true);
+  const uploaded = cloudRows[0].data;
+  assert.strictEqual(uploaded.ssinfotech_admin.bankConfigs[0].logoData, undefined, 'Built-in bank logo stripped from admin.bankConfigs');
+  assert.strictEqual(uploaded.ssinfotech_statement_records[0].bankLogo, undefined, 'Built-in bank logo stripped from statement record');
+  assert.strictEqual(uploaded.ssinfotech_slip_records[0].companyLogo, undefined, 'Duplicate companyLogo stripped from slip record');
+  assert.strictEqual(uploaded.ssinfotech_workspace_draft.bankStatement.bizLogoData, undefined, 'Built-in bank logo stripped from draft');
+  assert.strictEqual(uploaded.ssinfotech_workspace_draft.bankStatement.bizTx, undefined, 'Oversized draft transaction rows trimmed for cloud');
+
+  // Restore into clean storage and verify logos are re-hydrated automatically
+  localStorage.clear();
+  await SupabaseSync.restoreBackup(compactPush2.backup.id, { merge: false });
+  assert.strictEqual(DB.getStatementRecords()[0].bankLogo, fakeBuiltInLogo, 'Statement bankLogo re-hydrated on restore');
+  assert.strictEqual(DB.getSlipRecords()[0].companyLogo, fakeCompanyLogo, 'Slip companyLogo re-hydrated on restore');
+  console.log('✓ Cloud payload compaction, logo re-hydration & timeout retry verified');
+
+  // 15. SQL schema optimization verification
+  const sql = SupabaseSync.getSqlSchema();
+  assert.ok(sql.includes('REPLICA IDENTITY DEFAULT'), 'SQL uses REPLICA IDENTITY DEFAULT to avoid WAL bloat on prune');
+  assert.ok(sql.includes('LIMIT 10'), 'SQL prune trigger deletes in small batches');
+  console.log('✓ SQL setup script optimized against statement timeout');
 
   console.log('\n=========================================');
   console.log('ALL SUPABASE SYNC LOGIC TESTS PASSED!');

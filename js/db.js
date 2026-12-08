@@ -13,9 +13,10 @@ const DB = (() => {
   const SLIP_REC_KEY = 'ssinfotech_slip_records';
   const STMT_REC_KEY = 'ssinfotech_statement_records';
   const TOMBSTONES_KEY = 'ssinfotech_deleted_tombstones';
+  const DRAFT_KEY = 'ssinfotech_workspace_draft';
 
   /** Collections that live in the bulk store (IndexedDB when available) */
-  const PERSIST_KEYS = [KEY, ADMIN_KEY, SLIP_COMP_KEY, SLIP_REC_KEY, STMT_REC_KEY, TOMBSTONES_KEY];
+  const PERSIST_KEYS = [KEY, ADMIN_KEY, SLIP_COMP_KEY, SLIP_REC_KEY, STMT_REC_KEY, TOMBSTONES_KEY, DRAFT_KEY];
 
   /**
    * IndexedDB is the primary store. `_idb` stays null in environments
@@ -35,11 +36,32 @@ const DB = (() => {
     try { return localStorage.getItem(key); } catch { return null; }
   }
 
+  /** Emit cross-tab signal immediately after persistence settles */
+  function _emitCrossTabUpdate(type, key) {
+    const pulseKey = type === 'draft_updated' ? 'ssinfotech_draft_pulse' : 'ssinfotech_sync_pulse';
+    const pulseVal = JSON.stringify({ type, key, at: Date.now() });
+    const broadcast = () => {
+      try { localStorage.setItem(pulseKey, pulseVal); } catch {}
+      if (typeof SupabaseSync !== 'undefined' && typeof SupabaseSync.notifySiblingTabs === 'function') {
+        SupabaseSync.notifySiblingTabs(type, { key });
+      }
+    };
+    if (_idb && typeof _idb.flush === 'function') {
+      _idb.flush().then(broadcast).catch(broadcast);
+    } else {
+      broadcast();
+    }
+  }
+
   /** Write the raw string for a key — IDB when available, else localStorage */
   function _writeRaw(key, value, triggerSync = true) {
     const ok = _idb ? _idb.set(key, value) : _safeSetItem(key, value, false);
     if (ok && triggerSync) {
       try { localStorage.setItem('ssinfotech_last_mutation', String(Date.now())); } catch {}
+      // Persist immediately & notify any open sibling tabs in <50ms
+      if (key !== TOMBSTONES_KEY) {
+        _emitCrossTabUpdate('local_db_updated', key);
+      }
       if (typeof SupabaseSync !== 'undefined' &&
           typeof SupabaseSync.isAutoSyncEnabled === 'function' &&
           SupabaseSync.isAutoSyncEnabled()) {
@@ -475,6 +497,8 @@ const DB = (() => {
     'ssinfotech_device_id',         // per-device sync identity
     'ssinfotech_last_mutation',     // transient per-device mutation marker
     'ssinfotech_client_view_mode',  // per-device UI preference
+    'ssinfotech_sync_pulse',        // transient cross-tab DB signal
+    'ssinfotech_draft_pulse',       // transient cross-tab draft signal
   ]);
 
   function exportAll() {
@@ -857,6 +881,37 @@ const DB = (() => {
     _writeRaw(STMT_REC_KEY, JSON.stringify(list));
   }
 
+  // ── Live Workspace Draft (Cross-Tab & Session Continuity) ──
+  function getWorkspaceDraft() {
+    try {
+      const raw = _readRaw(DRAFT_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return (parsed && typeof parsed === 'object') ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveWorkspaceDraft(draft) {
+    if (!draft || typeof draft !== 'object') return false;
+    const payload = JSON.stringify(draft);
+    const ok = _writeRaw(DRAFT_KEY, payload, false);
+    if (ok) {
+      _emitCrossTabUpdate('draft_updated', DRAFT_KEY);
+    }
+    return ok;
+  }
+
+  function clearWorkspaceDraft() {
+    if (_idb && typeof _idb.remove === 'function') {
+      _idb.remove(DRAFT_KEY);
+    } else {
+      try { localStorage.removeItem(DRAFT_KEY); } catch {}
+    }
+    _emitCrossTabUpdate('draft_updated', DRAFT_KEY);
+  }
+
   function getLastMutationTime() {
     try {
       return parseInt(localStorage.getItem('ssinfotech_last_mutation') || '0', 10);
@@ -886,6 +941,7 @@ const DB = (() => {
            getStatementRecords, saveStatementRecord, removeStatementRecord,
            init, usingIndexedDB, getStorageEstimate, storageKeys,
            readKey, writeKey, exportAll, importAll, flush,
+           getWorkspaceDraft, saveWorkspaceDraft, clearWorkspaceDraft,
            getTombstones, getLastMutationTime, markSynced };
 })();
 

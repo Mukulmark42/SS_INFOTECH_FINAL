@@ -156,6 +156,7 @@ const IDBStore = (() => {
     const flushNow = () => { flush(); };
     window.addEventListener('pagehide', flushNow);
     window.addEventListener('beforeunload', flushNow);
+    window.addEventListener('blur', flushNow);
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') flushNow();
     });
@@ -211,7 +212,7 @@ const IDBStore = (() => {
     _flushTimer = setTimeout(() => {
       _flushTimer = null;
       flush();
-    }, 250);
+    }, 40);
   }
 
   async function flush() {

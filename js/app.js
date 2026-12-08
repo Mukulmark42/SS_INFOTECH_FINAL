@@ -19,6 +19,12 @@ const App = (() => {
   let activePrintData = null;
   let chartAY = null;
   let selectedClientIds = new Set();
+  let _currentActivePage = 'dashboard';
+  let _wizardDraftDirty = false;
+  let _slipDraftDirty = false;
+  let _stmtDraftDirty = false;
+  let _isRestoringDraft = false;
+  let _draftSaveTimer = null;
 
   // ── Offline IFSC Directory Fallback ─────────────────────────
   const OFFLINE_IFSC_MAP = {
@@ -436,6 +442,328 @@ const App = (() => {
     });
   }
 
+  // ── Live Workspace Draft Sync (Same-PC New Tab & Cross-Tab Continuity) ──
+  const _WIZARD_EXCLUDED_IDS = new Set(['ais-json-file']);
+  const _SLIP_EXCLUDED_IDS = new Set(['ss-cust-search', 'ss-saved-search', 'ss-new-earn-name', 'ss-new-earn-actual', 'ss-new-earn-salary', 'ss-new-ded-name', 'ss-new-ded-amt']);
+  const _STMT_EXCLUDED_IDS = new Set(['bs-logo-upload', 'bss-logo-upload']);
+
+  function _captureContainerFields(containerId, excludeIds) {
+    const container = document.getElementById(containerId);
+    const fields = {};
+    if (!container) return fields;
+    container.querySelectorAll('input, select, textarea').forEach(el => {
+      if (!el.id) return;
+      if (el.type === 'file' || el.type === 'button' || el.type === 'submit' || el.type === 'reset') return;
+      if (excludeIds && excludeIds.has(el.id)) return;
+      if (el.id.startsWith('bank-name-') || el.id.startsWith('bank-acc-') || el.id.startsWith('bank-ifsc-') || el.id.startsWith('bank-type-')) return;
+      if (el.type === 'checkbox' || el.type === 'radio') {
+        fields[el.id] = { __chk: true, checked: !!el.checked };
+      } else {
+        fields[el.id] = el.value;
+      }
+    });
+    return fields;
+  }
+
+  function _restoreContainerFields(containerId, fieldsMap, skipId) {
+    if (!fieldsMap || typeof fieldsMap !== 'object') return;
+    Object.entries(fieldsMap).forEach(([id, val]) => {
+      if (skipId && id === skipId) return;
+      const el = document.getElementById(id);
+      if (!el) return;
+      if (val && typeof val === 'object' && val.__chk) {
+        el.checked = !!val.checked;
+      } else if (val !== undefined && val !== null) {
+        el.value = String(val);
+      }
+    });
+  }
+
+  function _captureSlipEarningsRows() {
+    const rows = [];
+    document.querySelectorAll('#ss-earnings-list .ss-earn-row').forEach(row => {
+      const inputs = row.querySelectorAll('input');
+      rows.push({
+        type: row.dataset.type || '',
+        name: inputs[0]?.value || '',
+        actual: inputs[1]?.value || '0',
+        salary: inputs[2]?.value || '0',
+      });
+    });
+    return rows;
+  }
+
+  function _captureSlipDeductionsRows() {
+    const rows = [];
+    document.querySelectorAll('#ss-deductions-list .ss-ded-row').forEach(row => {
+      const inputs = row.querySelectorAll('input');
+      rows.push({
+        type: row.dataset.type || '',
+        name: inputs[0]?.value || '',
+        amount: inputs[1]?.value || '0',
+      });
+    });
+    return rows;
+  }
+
+  function _captureStatementRows(selector) {
+    const rows = [];
+    document.querySelectorAll(selector).forEach(row => {
+      rows.push({
+        tranId: row.querySelector('.stmt-tx-tranid')?.value || '',
+        txnDate: row.querySelector('.stmt-tx-date')?.value || '',
+        valueDate: row.dataset.valueDate || row.querySelector('.stmt-tx-date')?.value || '',
+        postedDate: row.dataset.postedDate || '',
+        description: row.querySelector('.stmt-tx-desc')?.value || '',
+        debit: row.querySelector('.stmt-tx-dr')?.value || '',
+        credit: row.querySelector('.stmt-tx-cr')?.value || '',
+        isSalary: row.classList.contains('stmt-salary-row'),
+      });
+    });
+    return rows;
+  }
+
+  function _captureWorkspaceDraft() {
+    if (_wizardDraftDirty) _syncBanks();
+    return {
+      version: 1,
+      tabId: (typeof SupabaseSync !== 'undefined' && SupabaseSync.getTabId) ? SupabaseSync.getTabId() : 'tab',
+      updatedAt: Date.now(),
+      activePage: (_currentActivePage && _currentActivePage !== 'admin') ? _currentActivePage : 'dashboard',
+      wizard: _wizardDraftDirty ? {
+        dirty: true,
+        currentStep,
+        editingClientId,
+        formNo: _v('f-form-no') || 'ITR-4',
+        selectedIncome: { ...selectedIncome },
+        selectedReport,
+        banks: banks.map(b => ({ ...b })),
+        fields: _captureContainerFields('page-new-computation', _WIZARD_EXCLUDED_IDS),
+      } : { dirty: false },
+      salarySlip: _slipDraftDirty ? {
+        dirty: true,
+        currentTab: _currentSlipTab,
+        selectedMonths: [..._selectedSlipMonths],
+        fields: _captureContainerFields('page-salary-slip', _SLIP_EXCLUDED_IDS),
+        earnings: _captureSlipEarningsRows(),
+        deductions: _captureSlipDeductionsRows(),
+      } : { dirty: false },
+      bankStatement: _stmtDraftDirty ? {
+        dirty: true,
+        persona: _currentStatementPersona,
+        editingStatementId: _editingStatementId || null,
+        editingSalaryStatementId: _editingSalaryStatementId || null,
+        bizLogoData: _statementBankLogoData || null,
+        salLogoData: _salaryStatementBankLogoData || null,
+        fields: _captureContainerFields('page-bank-statement', _STMT_EXCLUDED_IDS),
+        bizTx: _captureStatementRows('#stmt-tx-list .stmt-tx-row'),
+        salTx: _captureStatementRows('#stmt-salary-tx-list .stmt-tx-row'),
+      } : { dirty: false },
+    };
+  }
+
+  function _saveWorkspaceDraftNow() {
+    if (_draftSaveTimer) {
+      clearTimeout(_draftSaveTimer);
+      _draftSaveTimer = null;
+    }
+    if (_isRestoringDraft) return;
+    if (typeof DB === 'undefined' || typeof DB.saveWorkspaceDraft !== 'function') return;
+    try {
+      const draft = _captureWorkspaceDraft();
+      DB.saveWorkspaceDraft(draft);
+    } catch (e) {
+      console.warn('Workspace draft save failed:', e);
+    }
+  }
+
+  function _scheduleWorkspaceDraftSave(opts = {}) {
+    if (_isRestoringDraft) return;
+    if (opts.immediate) {
+      _saveWorkspaceDraftNow();
+      return;
+    }
+    if (_draftSaveTimer) clearTimeout(_draftSaveTimer);
+    _draftSaveTimer = setTimeout(() => {
+      _draftSaveTimer = null;
+      _saveWorkspaceDraftNow();
+    }, 180);
+  }
+
+  function _bindWorkspaceDraftListeners() {
+    const pages = [
+      { id: 'page-new-computation', onTouch: () => { _wizardDraftDirty = true; } },
+      { id: 'page-salary-slip', onTouch: (el) => { if (!el.id || !_SLIP_EXCLUDED_IDS.has(el.id)) _slipDraftDirty = true; } },
+      { id: 'page-bank-statement', onTouch: () => { _stmtDraftDirty = true; } },
+    ];
+    pages.forEach(({ id, onTouch }) => {
+      const el = document.getElementById(id);
+      if (!el || el.dataset.draftBound) return;
+      el.dataset.draftBound = '1';
+      const handler = (ev) => {
+        if (_isRestoringDraft) return;
+        const t = ev.target;
+        if (!t || (t.tagName !== 'INPUT' && t.tagName !== 'SELECT' && t.tagName !== 'TEXTAREA')) return;
+        onTouch(t);
+        _scheduleWorkspaceDraftSave();
+      };
+      el.addEventListener('input', handler);
+      el.addEventListener('change', handler);
+    });
+
+    if (typeof window !== 'undefined' && !window._ssDraftFlushBound) {
+      window._ssDraftFlushBound = true;
+      const flushDraft = () => {
+        if (_draftSaveTimer || _wizardDraftDirty || _slipDraftDirty || _stmtDraftDirty) {
+          _saveWorkspaceDraftNow();
+        }
+      };
+      window.addEventListener('pagehide', flushDraft);
+      window.addEventListener('beforeunload', flushDraft);
+      window.addEventListener('blur', flushDraft);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') flushDraft();
+      });
+    }
+  }
+
+  function _restoreWorkspaceDraft(draft, { isStartup = false, skipFocusedId = null } = {}) {
+    if (!draft || typeof draft !== 'object') return false;
+    const hasWizard = !!(draft.wizard && draft.wizard.dirty);
+    const hasSlip = !!(draft.salarySlip && draft.salarySlip.dirty);
+    const hasStmt = !!(draft.bankStatement && draft.bankStatement.dirty);
+    const hasPage = isStartup && draft.activePage && draft.activePage !== 'dashboard' && draft.activePage !== 'admin';
+    if (!hasWizard && !hasSlip && !hasStmt && !hasPage) return false;
+
+    _isRestoringDraft = true;
+    try {
+      // 1. Restore New Computation Wizard draft
+      if (hasWizard) {
+        const w = draft.wizard;
+        _wizardDraftDirty = true;
+        editingClientId = w.editingClientId || null;
+        selectedReport = w.selectedReport || 'classic';
+        selectedIncome = { ...(w.selectedIncome || { savings: true, bs: true }) };
+        const fn = document.getElementById('f-form-no');
+        if (fn && w.formNo) fn.value = w.formNo;
+        onFormNumberChange();
+        _syncItrCards(w.formNo || 'ITR-4');
+
+        ['savings', 'salary', 'stcg', 'ltcg', 'pl', 'bs', 'deductions'].forEach(head => {
+          const card = document.getElementById(`toggle-${head}`);
+          if (card) {
+            const on = !!selectedIncome[head];
+            card.classList.toggle('selected', on);
+            const chk = card.querySelector('.itc-check');
+            if (chk) chk.innerHTML = on ? '<i class="bi bi-check-circle-fill"></i>' : '<i class="bi bi-circle"></i>';
+          }
+        });
+
+        if (Array.isArray(w.banks) && w.banks.length) {
+          banks = w.banks.map(b => ({ ...b }));
+          _renderBanks();
+        }
+        _renderIncomeInputs();
+        _renderBalanceSheet();
+        _restoreContainerFields('page-new-computation', w.fields, skipFocusedId);
+        recalcIncome();
+        recalcBS();
+        _goToStep(w.currentStep || 1, { skipValidation: true, silentDraft: true });
+      }
+
+      // 2. Restore Salary Slip draft
+      if (hasSlip) {
+        const s = draft.salarySlip;
+        _slipDraftDirty = true;
+        _populateSlipCompanyDropdown();
+        _populateSlipYearDropdown();
+        if (Array.isArray(s.selectedMonths) && s.selectedMonths.length) {
+          _selectedSlipMonths = [...s.selectedMonths];
+          _renderSlipMonthChips();
+        }
+        _restoreContainerFields('page-salary-slip', s.fields, skipFocusedId);
+
+        if (Array.isArray(s.earnings) && s.earnings.length) {
+          const ec = document.getElementById('ss-earnings-list');
+          if (ec) {
+            ec.innerHTML = s.earnings.map(er => {
+              const dt = er.type ? ` data-type="${_esc(er.type)}"` : '';
+              const delBtn = (!er.type || er.type === 'special')
+                ? ''
+                : `<button class="btn btn-sm btn-outline-danger" onclick="this.closest('.ss-earn-row').remove();App.calcSlipNet()"><i class="bi bi-trash"></i></button>`;
+              const rowDelBtn = !er.type
+                ? `<button class="btn btn-sm btn-outline-danger" onclick="this.closest('.ss-earn-row').remove();App.calcSlipNet()"><i class="bi bi-trash"></i></button>`
+                : delBtn;
+              return `
+                <div class="ss-earn-row"${dt}>
+                  <input type="text" class="form-control form-control-sm" value="${_esc(er.name)}" readonly />
+                  <input type="number" class="form-control form-control-sm ss-earning-actual" value="${_esc(er.actual)}" min="0" oninput="App.calcSlipNet()" placeholder="Actual" />
+                  <input type="number" class="form-control form-control-sm ss-earning-salary" value="${_esc(er.salary)}" min="0" oninput="App.calcSlipNet()" placeholder="Salary" />
+                  ${rowDelBtn}
+                </div>`;
+            }).join('');
+          }
+        }
+        if (Array.isArray(s.deductions)) {
+          const dc = document.getElementById('ss-deductions-list');
+          if (dc) {
+            dc.innerHTML = s.deductions.map(dr => {
+              const dt = dr.type ? ` data-type="${_esc(dr.type)}"` : '';
+              return `
+                <div class="ss-ded-row"${dt}>
+                  <input type="text" class="form-control form-control-sm" value="${_esc(dr.name)}" readonly />
+                  <input type="number" class="form-control form-control-sm ss-deduction-amt" value="${_esc(dr.amount)}" min="0" oninput="App.calcSlipNet()" placeholder="Deducted" />
+                  <button class="btn btn-sm btn-outline-danger" onclick="this.closest('.ss-ded-row').remove();App.calcSlipNet()"><i class="bi bi-trash"></i></button>
+                </div>`;
+            }).join('');
+          }
+        }
+        calcSlipNet();
+        switchSlipTab(s.currentTab || 1, { silentDraft: true });
+      }
+
+      // 3. Restore Bank Statement draft
+      if (hasStmt) {
+        const st = draft.bankStatement;
+        _stmtDraftDirty = true;
+        _editingStatementId = st.editingStatementId || null;
+        _editingSalaryStatementId = st.editingSalaryStatementId || null;
+        _statementBankLogoData = st.bizLogoData || null;
+        _salaryStatementBankLogoData = st.salLogoData || null;
+        _populateBankStatementDropdown();
+        _populateSalaryBankStatementDropdown();
+        _populateSalaryCompanyList();
+        _restoreContainerFields('page-bank-statement', st.fields, skipFocusedId);
+
+        if (Array.isArray(st.bizTx) && st.bizTx.length) {
+          const bc = document.getElementById('stmt-tx-list');
+          if (bc) {
+            bc.innerHTML = '';
+            st.bizTx.forEach(t => _appendTxnRow(t));
+            recalcStatement();
+          }
+        }
+        if (Array.isArray(st.salTx) && st.salTx.length) {
+          const sc = document.getElementById('stmt-salary-tx-list');
+          if (sc) {
+            sc.innerHTML = '';
+            st.salTx.forEach(t => _appendSalaryTxnRow(t));
+            recalcSalaryStatement();
+          }
+        }
+        setBankStatementPersona(st.persona || 'business', { preserveDraft: true, silentDraft: true });
+      }
+
+      // 4. Switch to previous tab's active page on fresh tab startup
+      if (hasPage) {
+        navTo(draft.activePage, { preserveDraft: true, silentDraft: true });
+      }
+      return hasWizard || hasSlip || hasStmt || hasPage;
+    } finally {
+      _isRestoringDraft = false;
+    }
+  }
+
   // ── Init ───────────────────────────────────────────────────
   async function init() {
     // Boot the storage layer first: hydrates the IndexedDB cache and
@@ -459,9 +787,28 @@ const App = (() => {
     _initBanks();
     _initBankAutocomplete();
     _bindReportModal();
-    navTo('dashboard');
+    _bindWorkspaceDraftListeners();
+    navTo('dashboard', { silentDraft: true });
     _refreshDashboard();
     _initAdminPanel({ skipCloudTest: true });
+
+    // Restore active task / unsaved inputs from previous tab (same-PC instant continuity)
+    try {
+      const restored = _restoreWorkspaceDraft(
+        (typeof DB !== 'undefined' && DB.getWorkspaceDraft) ? DB.getWorkspaceDraft() : null,
+        { isStartup: true }
+      );
+      if (restored) {
+        _showCloudToast({
+          title: '⚡ Previous Task Resumed',
+          message: `Restored your active work on <strong>${_esc(_pageTitle(_currentActivePage))}</strong>.`,
+          type: 'info',
+          delay: 3500
+        });
+      }
+    } catch (err) {
+      console.warn('Workspace draft restore skipped:', err);
+    }
 
     // Startup Cloud Sync: checks if device is empty to auto-restore, pulls peer updates, or pushes pending offline edits
     await _runStartupCloudSync();
@@ -469,11 +816,12 @@ const App = (() => {
   }
 
   // ── Navigation ─────────────────────────────────────────────
-  function navTo(page) {
+  function navTo(page, opts = {}) {
     if (page === 'admin' && !_isAdminUnlocked()) {
       openAdminPinModal();
       return;
     }
+    _currentActivePage = page;
     document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
     document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
     const el = document.getElementById(`page-${page}`);
@@ -487,12 +835,16 @@ const App = (() => {
 
     if (page === 'clients')    _renderClientTable();
     if (page === 'dashboard')  _refreshDashboard();
-    if (page === 'new-computation') _resetWizard();
-    if (page === 'salary-slip') _initSlipPage();
-    if (page === 'bank-statement') {
+    if (page === 'new-computation' && !opts.preserveDraft) _resetWizard();
+    if (page === 'salary-slip' && !opts.preserveDraft) _initSlipPage();
+    if (page === 'bank-statement' && !opts.preserveDraft) {
       setBankStatementPersona(_currentStatementPersona);
     }
     if (page === 'admin') _initAdminPanel();
+
+    if (!opts.silentDraft && !_isRestoringDraft && page !== 'admin') {
+      _scheduleWorkspaceDraftSave();
+    }
   }
 
   function _bindNav() {
@@ -693,15 +1045,22 @@ const App = (() => {
     editingClientId = null;
     selectedIncome = { savings: true, stcg: false, pl: false, bs: true };
     selectedReport = 'classic';
-    _renderBanks();
-    _renderIncomeInputs();
-    _renderBalanceSheet();
-    _clearForm();
-    const fn = document.getElementById('f-form-no');
-    if (fn) fn.value = 'ITR-4';
-    _syncItrCards('ITR-4');
-    onFormNumberChange();
-    _goToStep(1);
+    _isRestoringDraft = true;
+    try {
+      _renderBanks();
+      _renderIncomeInputs();
+      _renderBalanceSheet();
+      _clearForm();
+      const fn = document.getElementById('f-form-no');
+      if (fn) fn.value = 'ITR-4';
+      _syncItrCards('ITR-4');
+      onFormNumberChange();
+      _goToStep(1, { skipValidation: true, silentDraft: true });
+    } finally {
+      _isRestoringDraft = false;
+    }
+    _wizardDraftDirty = false;
+    _scheduleWorkspaceDraftSave({ immediate: true });
   }
 
   function selectItrFormat(code, autoProceed = false) {
@@ -710,6 +1069,10 @@ const App = (() => {
     if (fn) fn.value = code;
     onFormNumberChange();
     _syncItrCards(code);
+    if (!_isRestoringDraft) {
+      _wizardDraftDirty = true;
+      _scheduleWorkspaceDraftSave();
+    }
     if (autoProceed) {
       nextStep();
     }
@@ -775,8 +1138,8 @@ const App = (() => {
     }
   }
 
-  function _goToStep(step) {
-    if (step > currentStep) {
+  function _goToStep(step, opts = {}) {
+    if (!opts.skipValidation && step > currentStep) {
       // Validate intermediate steps before jumping forward
       for (let s = currentStep; s < step; s++) {
         if (!_validateStep(s)) return;
@@ -813,6 +1176,10 @@ const App = (() => {
     }
 
     if (step === 5) recalcIncome();
+    if (!opts.silentDraft && !_isRestoringDraft) {
+      if (step > 1) _wizardDraftDirty = true;
+      _scheduleWorkspaceDraftSave();
+    }
   }
 
   function _validateStep(step) {
@@ -1066,6 +1433,7 @@ const App = (() => {
         : 'Under <strong>Section 44AD (Business)</strong>, profit is automatically declared at <strong>20%</strong> of turnover. Turnover will be auto-calculated from your declared business income.';
     }
     recalcIncome();
+    if (!_isRestoringDraft) { _wizardDraftDirty = true; _scheduleWorkspaceDraftSave(); }
   }
 
   // ── Nature of Business ─────────────────────────────────────
@@ -1264,6 +1632,7 @@ const App = (() => {
     }
 
     recalcIncome();
+    if (!_isRestoringDraft) { _wizardDraftDirty = true; _scheduleWorkspaceDraftSave(); }
   }
 
   // ── Banks ──────────────────────────────────────────────────
@@ -1276,6 +1645,7 @@ const App = (() => {
     _syncBanks();
     banks.push({ id: _uid(), name: '', accountNo: '', ifsc: '', type: 'SB', primary: false });
     _renderBanks();
+    if (!_isRestoringDraft) { _wizardDraftDirty = true; _scheduleWorkspaceDraftSave(); }
   }
 
   function removeBank(id) {
@@ -1285,12 +1655,14 @@ const App = (() => {
     // Ensure one primary
     if (!banks.find(b => b.primary)) banks[0].primary = true;
     _renderBanks();
+    if (!_isRestoringDraft) { _wizardDraftDirty = true; _scheduleWorkspaceDraftSave(); }
   }
 
   function setPrimary(id) {
     _syncBanks();
     banks.forEach(b => b.primary = (b.id === id));
     _renderBanks();
+    if (!_isRestoringDraft) { _wizardDraftDirty = true; _scheduleWorkspaceDraftSave(); }
   }
 
   function _syncBanks() {
@@ -1356,6 +1728,7 @@ const App = (() => {
       _renderIncomeInputs();
     }
     recalcIncome();
+    if (!_isRestoringDraft) { _wizardDraftDirty = true; _scheduleWorkspaceDraftSave(); }
   }
 
   function _renderIncomeInputs() {
@@ -1596,6 +1969,7 @@ const App = (() => {
       }
     }
     recalcIncome();
+    if (!_isRestoringDraft) { _wizardDraftDirty = true; _scheduleWorkspaceDraftSave(); }
   }
 
   function onMainIncomeInput() {
@@ -1627,6 +2001,7 @@ const App = (() => {
       }
     }
     recalcIncome();
+    if (!_isRestoringDraft) { _wizardDraftDirty = true; _scheduleWorkspaceDraftSave(); }
   }
 
   function onSalaryGrossInput() {
@@ -1656,6 +2031,7 @@ const App = (() => {
       }
     }
     recalcIncome();
+    if (!_isRestoringDraft) { _wizardDraftDirty = true; _scheduleWorkspaceDraftSave(); }
   }
 
   function onSalaryTdsInput() {
@@ -1663,6 +2039,7 @@ const App = (() => {
     const elSub = document.getElementById('f-sal-tds-sub');
     if (elSub && elSub.value !== v) elSub.value = v;
     recalcIncome();
+    if (!_isRestoringDraft) { _wizardDraftDirty = true; _scheduleWorkspaceDraftSave(); }
   }
 
   function onSalaryTdsSubInput() {
@@ -1670,6 +2047,7 @@ const App = (() => {
     const elTop = document.getElementById('f-sal-tds');
     if (elTop && elTop.value !== v) elTop.value = v;
     recalcIncome();
+    if (!_isRestoringDraft) { _wizardDraftDirty = true; _scheduleWorkspaceDraftSave(); }
   }
 
   function autoMatchSalaryTDS() {
@@ -2804,6 +3182,8 @@ Tax & Financial Consultancy Services`);
     if (saved && saved.id) {
       editingClientId = saved.id;
     }
+    _wizardDraftDirty = true;
+    _scheduleWorkspaceDraftSave({ immediate: true });
     _refreshDashboard();
     _renderClientTable();
     return saved;
@@ -3699,8 +4079,10 @@ Tax & Financial Consultancy Services`);
       }
 
       currentStep = 2;
-      _goToStep(2);
+      _goToStep(2, { skipValidation: true, silentDraft: true });
       _syncItrCards(c.formNumber || (c.nature ? 'ITR-4' : 'ITR-1'));
+      _wizardDraftDirty = true;
+      _scheduleWorkspaceDraftSave({ immediate: true });
     }, 100);
   }
 
@@ -3981,6 +4363,7 @@ Tax & Financial Consultancy Services`);
     ssinfotech_slip_records: 'array',
     ssinfotech_statement_records: 'array',
     ssinfotech_deleted_tombstones: 'object',
+    ssinfotech_workspace_draft: 'object',
   };
 
   function _backupKeys() {
@@ -4049,7 +4432,8 @@ Tax & Financial Consultancy Services`);
         return;
       }
       if (key === 'ssinfotech_supabase_config' || key === 'ssinfotech_device_id' ||
-          key === 'ssinfotech_last_mutation' || key === 'ssinfotech_client_view_mode') {
+          key === 'ssinfotech_last_mutation' || key === 'ssinfotech_client_view_mode' ||
+          key === 'ssinfotech_sync_pulse' || key === 'ssinfotech_draft_pulse') {
         // Older backups captured these per-device keys; accept and ignore them.
         return;
       }
@@ -4227,6 +4611,9 @@ Tax & Financial Consultancy Services`);
       if (res.status === 'auto_restored') {
         _updateTopbarCloudState('synced', 'Cloud Restored');
         _refreshAllActiveViews();
+        if (!_wizardDraftDirty && !_slipDraftDirty && !_stmtDraftDirty && typeof DB !== 'undefined' && DB.getWorkspaceDraft) {
+          _restoreWorkspaceDraft(DB.getWorkspaceDraft(), { isStartup: true });
+        }
         _showCloudToast({
           title: '☁️ Cloud Backup Restored',
           message: `Loaded <strong>${res.stats.clients} Computations</strong>, <strong>${res.stats.statements} Statements</strong>, and <strong>${res.stats.slips} Payslips</strong> from Supabase.`,
@@ -4236,6 +4623,9 @@ Tax & Financial Consultancy Services`);
       } else if (res.status === 'auto_merged') {
         _updateTopbarCloudState('synced', 'Cloud Synced');
         _refreshAllActiveViews();
+        if (!_wizardDraftDirty && !_slipDraftDirty && !_stmtDraftDirty && typeof DB !== 'undefined' && DB.getWorkspaceDraft) {
+          _restoreWorkspaceDraft(DB.getWorkspaceDraft(), { isStartup: false });
+        }
         _showCloudToast({
           title: '⚡ Cloud Data Synced',
           message: `Merged the latest snapshot automatically — <strong>${res.stats.clients} Computations</strong>, <strong>${res.stats.statements} Statements</strong>, <strong>${res.stats.slips} Payslips</strong>.`,
@@ -4388,6 +4778,18 @@ Tax & Financial Consultancy Services`);
       window.addEventListener('supabase:realtime-status', (e) => {
         const status = e.detail?.status;
         _updateRealtimeBadge(status);
+      });
+
+      // Live workspace draft synced from a sibling tab
+      window.addEventListener('supabase:draft-synced', () => {
+        if (_isRestoringDraft) return;
+        const draft = (typeof DB !== 'undefined' && DB.getWorkspaceDraft) ? DB.getWorkspaceDraft() : null;
+        if (draft) {
+          _restoreWorkspaceDraft(draft, {
+            isStartup: false,
+            skipFocusedId: document.activeElement?.id || null
+          });
+        }
       });
 
       _supabaseEventBound = true;
@@ -6532,6 +6934,7 @@ Tax & Financial Consultancy Services`);
     }
     _renderSlipMonthChips();
     _updateDaysInMonth();
+    if (!_isRestoringDraft) { _slipDraftDirty = true; _scheduleWorkspaceDraftSave(); }
   }
 
   function selectSlipMonthsPreset(preset) {
@@ -6561,6 +6964,7 @@ Tax & Financial Consultancy Services`);
     }
     _renderSlipMonthChips();
     _updateDaysInMonth();
+    if (!_isRestoringDraft) { _slipDraftDirty = true; _scheduleWorkspaceDraftSave(); }
   }
 
   function getSelectedSlipMonths() {
@@ -6574,7 +6978,7 @@ Tax & Financial Consultancy Services`);
   // ── Salary Slip Tab Navigation ────────────────────────────
   let _currentSlipTab = 1;
 
-  function switchSlipTab(tabIndex) {
+  function switchSlipTab(tabIndex, opts = {}) {
     const idx = parseInt(tabIndex) || 1;
     _currentSlipTab = Math.max(1, Math.min(7, idx));
 
@@ -6605,6 +7009,10 @@ Tax & Financial Consultancy Services`);
     const slipPage = document.getElementById('page-salary-slip');
     if (slipPage) {
       slipPage.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    if (!opts.silentDraft && !_isRestoringDraft && _currentSlipTab > 1) {
+      _slipDraftDirty = true;
+      _scheduleWorkspaceDraftSave();
     }
   }
 
@@ -7281,8 +7689,17 @@ Tax & Financial Consultancy Services`);
     const records = DB.getSlipRecords();
     const r = records.find(rec => rec.id === id);
     if (!r) return;
+    let logoData = r.companyLogo || null;
+    if (!logoData && typeof DB.getSlipCompanies === 'function') {
+      const comps = DB.getSlipCompanies();
+      const match = comps.find(c =>
+        (r.companyId && c.id === r.companyId) ||
+        (r.companyName && c.name && c.name.trim().toUpperCase() === r.companyName.trim().toUpperCase())
+      );
+      if (match && match.logoData) logoData = match.logoData;
+    }
     const html = SalarySlipEngine.generate({
-      company: { name: r.companyName, address: r.companyAddress, logoData: r.companyLogo, logoText: r.companyLogoText, phone: r.companyPhone, email: r.companyEmail },
+      company: { name: r.companyName, address: r.companyAddress, logoData, logoText: r.companyLogoText, phone: r.companyPhone, email: r.companyEmail },
       month: r.month, year: r.year,
       employee: { id: r.empCode, name: r.empName, location: r.location, division: r.division, designation: r.designation, doj: r.doj, uan: r.uan, esic: r.esic, pan: r.pan, bankName: r.bankName, acNo: r.acNo, ifsc: r.ifsc },
       attendance: { totalDays: r.totalDays, daysPaid: r.daysPaid, lop: r.lop },
@@ -7394,6 +7811,7 @@ Tax & Financial Consultancy Services`);
     if (te) te.textContent = fmtN(totalEarn);
     if (td) td.textContent = fmtN(totalDed);
     if (np) np.textContent = fmtN(net);
+    if (!_isRestoringDraft && _slipDraftDirty) _scheduleWorkspaceDraftSave();
   }
 
   function addSlipEarning() {
@@ -7469,7 +7887,9 @@ Tax & Financial Consultancy Services`);
       if (el) el.value = 'corporate';
     });
     calcSlipNet();
-    switchSlipTab(1);
+    _slipDraftDirty = false;
+    switchSlipTab(1, { silentDraft: true });
+    if (!_isRestoringDraft) _scheduleWorkspaceDraftSave({ immediate: true });
   }
 
   function onSlipFormatChange(val) {
@@ -7781,7 +8201,7 @@ Tax & Financial Consultancy Services`);
   // ── Bank Statement Persona Switcher ──────────────────────────
   let _currentStatementPersona = 'business';
 
-  function setBankStatementPersona(persona) {
+  function setBankStatementPersona(persona, opts = {}) {
     _currentStatementPersona = persona;
     const bizBtn = document.getElementById('bs-persona-business');
     const salBtn = document.getElementById('bs-persona-salary');
@@ -7793,13 +8213,26 @@ Tax & Financial Consultancy Services`);
       salBtn?.classList.remove('active');
       bizPanel?.classList.add('active');
       salPanel?.classList.remove('active');
-      _initBankStatementPage();
+      if (!opts.preserveDraft) {
+        _initBankStatementPage();
+      } else {
+        renderSavedStatements();
+        recalcStatement();
+      }
     } else {
       bizBtn?.classList.remove('active');
       salBtn?.classList.add('active');
       bizPanel?.classList.remove('active');
       salPanel?.classList.add('active');
-      _initSalaryBankStatementPage();
+      if (!opts.preserveDraft) {
+        _initSalaryBankStatementPage();
+      } else {
+        renderSavedSalaryStatements();
+        recalcSalaryStatement();
+      }
+    }
+    if (!opts.silentDraft && !_isRestoringDraft) {
+      _scheduleWorkspaceDraftSave();
     }
   }
 
@@ -7921,6 +8354,7 @@ Tax & Financial Consultancy Services`);
     }
 
     showCloudToast(`Applied ${preset.name} preset (${preset.style.toUpperCase()})`, 'info');
+    if (!_isRestoringDraft) { _stmtDraftDirty = true; _scheduleWorkspaceDraftSave(); }
   }
 
   function fillStatementDemoData(persona) {
@@ -8221,6 +8655,7 @@ Tax & Financial Consultancy Services`);
       : `Minimum balance of ₹ ${minBalance.toLocaleString('en-IN')} maintained throughout the period.`);
     const noteEl = document.getElementById('stmt-min-note');
     if (noteEl) noteEl.classList.toggle('warn', breachCount > 0);
+    if (!_isRestoringDraft && _stmtDraftDirty) _scheduleWorkspaceDraftSave();
   }
 
   function _setText(id, text) {
@@ -8465,6 +8900,8 @@ Tax & Financial Consultancy Services`);
     _populateBankStatementDropdown();
     _populateStatementDates();
     _renderStatementTx();
+    _stmtDraftDirty = false;
+    if (!_isRestoringDraft) _scheduleWorkspaceDraftSave({ immediate: true });
   }
 
   function renderSavedStatements() {
@@ -8839,6 +9276,7 @@ Tax & Financial Consultancy Services`);
       `;
       noteEl.classList.toggle('warn', breachCount > 0);
     }
+    if (!_isRestoringDraft && _stmtDraftDirty) _scheduleWorkspaceDraftSave();
   }
 
   function _collectSalaryStatementData() {
@@ -9090,6 +9528,8 @@ Tax & Financial Consultancy Services`);
     _populateSalaryStatementDates();
     _populateSalaryCompanyList();
     _renderSalaryStatementTx();
+    _stmtDraftDirty = false;
+    if (!_isRestoringDraft) _scheduleWorkspaceDraftSave({ immediate: true });
   }
 
   function renderSavedSalaryStatements() {
