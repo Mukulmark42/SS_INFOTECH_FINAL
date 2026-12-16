@@ -2096,6 +2096,7 @@
                 <select class="form-select form-select-sm" id="ss-format" onchange="App.onSlipFormatChange(this.value)">
                   <option value="corporate" selected>Corporate Standard (Classic Box)</option>
                   <option value="classic2">Classic Format 2</option>
+                  <option value="classic3">YCPL / VIVO</option>
                   <option value="modern">Modern Corporate (Executive Navy &amp; Emerald)</option>
                   <option value="compact">Corporate Compact (Enterprise Slate)</option>
                 </select>
@@ -2174,7 +2175,7 @@
               <div class="ss-field"><label class="ss-label">Designation</label><input type="text" class="form-control form-control-sm text-uppercase" id="ss-emp-designation" placeholder="e.g. Manager" /></div>
               <div class="ss-field"><label class="ss-label">Date of Joining</label><input type="date" class="form-control form-control-sm" id="ss-emp-doj" /></div>
               <div class="ss-field"><label class="ss-label">UAN</label><input type="text" class="form-control form-control-sm text-uppercase font-monospace" id="ss-emp-uan" placeholder="12-digit UAN" maxlength="12" oninput="App.onSlipUanChange()" /></div>
-              <div class="ss-field"><label class="ss-label">ESIC No</label><input type="text" class="form-control form-control-sm text-uppercase font-monospace" id="ss-emp-esic" placeholder="ESIC Number" /></div>
+              <div class="ss-field"><label class="ss-label">ESIC No</label><input type="text" class="form-control form-control-sm text-uppercase font-monospace" id="ss-emp-esic" placeholder="ESIC Number" oninput="App.onSlipEsicChange()" /></div>
               <div class="ss-field"><label class="ss-label">PAN No</label><input type="text" class="form-control form-control-sm text-uppercase font-monospace" id="ss-emp-pan" placeholder="PAN" maxlength="10" /></div>
             </div>
             <div class="ss-form-grid" style="margin-top:10px">
@@ -2206,7 +2207,7 @@
 
             <!-- Auto-fill Panel -->
             <div class="ss-mode-panel active" id="ss-auto-panel">
-              <div class="ss-form-grid ss-form-grid-3" style="margin-top:14px">
+              <div class="ss-form-grid ss-form-grid-4" style="margin-top:14px">
                 <div class="ss-field">
                   <label class="ss-label">Desired Net Salary (₹) <span class="ss-required">*</span></label>
                   <input type="number" class="form-control form-control-sm" id="ss-net-salary-input" placeholder="e.g. 30000" min="0" oninput="App.previewSlipAuto()" />
@@ -2220,9 +2221,17 @@
                 </div>
                 <div class="ss-field">
                   <label class="ss-label">PF Applicable</label>
-                  <select class="form-select form-select-sm" id="ss-pf-applicable" onchange="App.previewSlipAuto()">
+                  <select class="form-select form-select-sm" id="ss-pf-applicable" onchange="App.onSlipUanChange()">
                     <option value="auto" selected>Auto (Only if UAN entered)</option>
                     <option value="yes">Yes (12% of Basic)</option>
+                    <option value="no">No</option>
+                  </select>
+                </div>
+                <div class="ss-field">
+                  <label class="ss-label">ESIC Applicable</label>
+                  <select class="form-select form-select-sm" id="ss-esic-applicable" onchange="App.onSlipEsicChange()">
+                    <option value="auto" selected>Auto (Only if ESIC entered)</option>
+                    <option value="yes">Yes (0.75% of Gross)</option>
                     <option value="no">No</option>
                   </select>
                 </div>
@@ -2233,6 +2242,7 @@
                 <div class="ss-auto-item"><span>HRA</span><strong id="ss-auto-hra">₹ 0</strong></div>
                 <div class="ss-auto-item"><span>Special Allow.</span><strong id="ss-auto-special">₹ 0</strong></div>
                 <div class="ss-auto-item"><span>PF (12%)</span><strong id="ss-auto-pf">₹ 0</strong></div>
+                <div class="ss-auto-item"><span>ESIC (0.75%)</span><strong id="ss-auto-esic">₹ 0</strong></div>
                 <div class="ss-auto-item ss-auto-net"><span>Net Pay</span><strong id="ss-auto-net">₹ 0</strong></div>
               </div>
               <div style="margin-top:14px" class="d-flex gap-2">
@@ -2322,6 +2332,7 @@
                 <select class="form-select form-select-sm" id="ss-format-summary" style="width: auto; min-width: 230px;" onchange="App.onSlipFormatChange(this.value)">
                   <option value="corporate" selected>Corporate Standard (Classic Box)</option>
                   <option value="classic2">Classic Format 2</option>
+                  <option value="classic3">YCPL / VIVO</option>
                   <option value="modern">Modern Corporate (Executive Navy &amp; Emerald)</option>
                   <option value="compact">Corporate Compact (Enterprise Slate)</option>
                 </select>

@@ -31,6 +31,17 @@ const SalarySlipEngine = (() => {
     return v.toFixed(2);
   }
 
+  function _fmtComma2(n) {
+    const v = parseFloat(n) || 0;
+    return v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  function _fmtDays2(val, fallback) {
+    if (val === undefined || val === null || val === '') val = fallback;
+    const num = parseFloat(val);
+    return isNaN(num) ? String(val) : num.toFixed(2);
+  }
+
   function _numToWords(n) {
     if (n === 0) return 'Zero';
     const ones = ['','One','Two','Three','Four','Five','Six','Seven','Eight','Nine','Ten','Eleven','Twelve','Thirteen','Fourteen','Fifteen','Sixteen','Seventeen','Eighteen','Nineteen'];
@@ -799,6 +810,191 @@ const SalarySlipEngine = (() => {
     </div>`;
   }
 
+  /* ═══════════════════════════════════════════════════════════════════════════
+     FORMAT 5 – CLASSIC FORMAT 3 (Yingjia Grid Ledger)
+     Full-bordered corporate grid with right-aligned company logo, 6-col employee
+     matrix (Grade, Father Name, Department, Distrubutor, Branch, outlet name,
+     PF A/c No. removed), 3-line attendance strip, 9-column Earnings/Deductions
+     with Arrears & Totals, Net Payable with words, and no Leave Status block.
+  ═══════════════════════════════════════════════════════════════════════════ */
+
+  function _renderClassic3(data) {
+    const d = _extractSlipData(data);
+    const addrHtml = d.compAddr ? _esc(d.compAddr).replace(/\n/g, ',<br>') : '';
+    const monthShort = _shortMonth(data.month || 'Sep');
+    const yearStr = data.year || new Date().getFullYear();
+    const titleMonth = `${monthShort} - ${yearStr}`;
+
+    let logoHtml = '';
+    if (d.logoData) {
+      logoHtml = `<img src="${d.logoData}" alt="${_esc(d.compName)}" class="c3-logo-img" />`;
+    } else if (d.c && d.c.logoText) {
+      logoHtml = `<div class="c3-logo-text">${_esc(d.c.logoText)}</div>`;
+    }
+
+    const totalMonthly = d.earnings.reduce((s, r) => {
+      const m = (r && r.actual !== undefined && r.actual !== '') ? parseFloat(r.actual) : parseFloat(r?.salary);
+      return s + (isNaN(m) ? 0 : m);
+    }, 0);
+
+    const maxRows = Math.max(d.earnings.length, d.dedItems.length, 4);
+    let tableRows = '';
+    for (let i = 0; i < maxRows; i++) {
+      const er = d.earnings[i];
+      const dr = d.dedItems[i];
+      const erName = er && er.name ? _esc(er.name) : '&nbsp;';
+      const erEarnVal = er ? ((er.salary !== undefined && er.salary !== '') ? parseFloat(er.salary) || 0 : (parseFloat(er.actual) || 0)) : null;
+      const erMonVal = er ? ((er.actual !== undefined && er.actual !== '') ? parseFloat(er.actual) || 0 : erEarnVal) : null;
+      const erArrVal = er ? (parseFloat(er.arrears) || 0) : null;
+      const erTotVal = er ? (erEarnVal + erArrVal) : null;
+
+      const drName = dr && dr.name ? _esc(dr.name) : '&nbsp;';
+      const drAmtVal = (dr && dr.amount !== undefined && dr.amount !== '') ? (parseFloat(dr.amount) || 0) : null;
+      const drArrVal = dr ? (parseFloat(dr.arrears) || 0) : null;
+      const drTotVal = dr ? ((drAmtVal || 0) + drArrVal) : null;
+
+      tableRows += `
+      <tr class="c3-fin-row">
+        <td class="c3-td-name">${erName}</td>
+        <td class="c3-td-num">${erMonVal !== null ? fmt(erMonVal) : '&nbsp;'}</td>
+        <td class="c3-td-num">${erEarnVal !== null ? fmt(erEarnVal) : '&nbsp;'}</td>
+        <td class="c3-td-num">${erArrVal !== null ? fmt(erArrVal) : '&nbsp;'}</td>
+        <td class="c3-td-num c3-col-sep">${erTotVal !== null ? fmt(erTotVal) : '&nbsp;'}</td>
+        <td class="c3-td-name">${drName}</td>
+        <td class="c3-td-num">${drAmtVal !== null ? fmt(drAmtVal) : '&nbsp;'}</td>
+        <td class="c3-td-num">${drArrVal !== null ? fmt(drArrVal) : '&nbsp;'}</td>
+        <td class="c3-td-num">${drTotVal !== null ? fmt(drTotVal) : '&nbsp;'}</td>
+      </tr>`;
+    }
+
+    const totalDays2 = _fmtDays2(d.att.totalDays, 30);
+    const daysPaid2  = _fmtDays2(d.att.daysPaid, totalDays2);
+    const lop2       = _fmtDays2(d.att.lop, 0);
+    const netRounded = Math.round(d.netPay);
+    const netWords   = `${_numToWords(Math.max(0, netRounded))} Only`;
+
+    return `
+    <div class="slip-card-wrapper fmt-classic3">
+      <div class="c3-outer">
+
+        <!-- ── HEADER ── -->
+        <div class="c3-header">
+          <div class="c3-header-spacer"></div>
+          <div class="c3-header-center">
+            <div class="c3-comp-name">${_esc(d.compName)}</div>
+            ${addrHtml ? `<div class="c3-comp-addr">${addrHtml}</div>` : ''}
+            <div class="c3-slip-subtitle">Pay slip for the month of ${_esc(titleMonth)}</div>
+          </div>
+          <div class="c3-header-logo">${logoHtml}</div>
+        </div>
+
+        <!-- ── EMPLOYEE DETAILS GRID ── -->
+        <table class="c3-emp-table">
+          <tr>
+            <td class="c3-lbl">Employee Code</td>
+            <td class="c3-val">${_esc(d.empId === '--' ? '' : d.empId)}</td>
+            <td class="c3-lbl">Employee Name</td>
+            <td class="c3-val">${_esc(d.empName === '--' ? '' : d.empName)}</td>
+            <td class="c3-lbl">Designation</td>
+            <td class="c3-val">${_esc(d.empDesignation === '--' ? '' : d.empDesignation)}</td>
+          </tr>
+          <tr>
+            <td class="c3-lbl">Located</td>
+            <td class="c3-val">${_esc(d.rawEmpLocation === '--' ? '' : d.rawEmpLocation)}</td>
+            <td class="c3-lbl">Date of Joining</td>
+            <td class="c3-val">${_esc(d.empDoj === '--' ? '' : d.empDoj)}</td>
+            <td class="c3-lbl">ESIC No</td>
+            <td class="c3-val">${_esc(d.empEsic === '--' ? '' : d.empEsic)}</td>
+          </tr>
+          <tr>
+            <td class="c3-lbl">Bank Name</td>
+            <td class="c3-val">${_esc(d.empBankName === '--' ? '' : d.empBankName)}</td>
+            <td class="c3-lbl">Bank A/c No.</td>
+            <td class="c3-val">${_esc(d.empAcNo === '--' ? '' : d.empAcNo)}</td>
+            <td class="c3-lbl">PAN No</td>
+            <td class="c3-val">${_esc(d.empPan === '--' ? '' : d.empPan)}</td>
+          </tr>
+          <tr>
+            <td class="c3-lbl">UAN No</td>
+            <td class="c3-val">${_esc(d.empUan === '--' ? '' : d.empUan)}</td>
+            <td class="c3-lbl">&nbsp;</td>
+            <td class="c3-val">&nbsp;</td>
+            <td class="c3-lbl">&nbsp;</td>
+            <td class="c3-val">&nbsp;</td>
+          </tr>
+        </table>
+
+        <!-- ── ATTENDANCE LINES ── -->
+        <div class="c3-att-row">
+          <span><strong>Month Day :</strong> ${totalDays2}</span>
+          <span><strong>Working Days :</strong> ${daysPaid2}</span>
+          <span><strong>On Duty/Tour :</strong> 0.00</span>
+          <span><strong>Holiday :</strong> 0.00</span>
+          <span><strong>Week off :</strong> 0.00</span>
+          <span><strong>Paid days :</strong> ${daysPaid2}</span>
+        </div>
+        <div class="c3-att-row">
+          <span><strong>Absent Days :</strong> 0.00</span>
+          <span><strong>Paid Leave :</strong> 0.00</span>
+          <span><strong>Unpaid Leave :</strong> ${lop2}</span>
+          <span><strong>Arrear Month :</strong> &nbsp;</span>
+          <span><strong>Arrear Days :</strong> 0.00</span>
+        </div>
+        <div class="c3-att-row">
+          <span><strong>Late Days :</strong> 0.00</span>
+          <span><strong>OT Hours :</strong> 0.00</span>
+          <span><strong>W. OT Hours</strong> &nbsp; 0.00</span>
+          <span><strong>H. OT Hours</strong> &nbsp; 0.00</span>
+          <span><strong>Gate Pass Days :</strong> 0.00</span>
+        </div>
+
+        <!-- ── 9-COLUMN FINANCIAL TABLE ── -->
+        <table class="c3-fin-table">
+          <thead>
+            <tr>
+              <th class="c3-th-name">Salary Components</th>
+              <th class="c3-th-num">Monthly<br>Amount</th>
+              <th class="c3-th-num">Earning<br>Amount</th>
+              <th class="c3-th-num">Arrears<br>Amount</th>
+              <th class="c3-th-num c3-col-sep">Total</th>
+              <th class="c3-th-name">Deduction</th>
+              <th class="c3-th-num">Deduction<br>Amount</th>
+              <th class="c3-th-num">Arrears<br>Amount</th>
+              <th class="c3-th-num">Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${tableRows}
+          </tbody>
+          <tfoot>
+            <tr class="c3-tot-row">
+              <td class="c3-tot-lbl">Total (Gross Salary)</td>
+              <td class="c3-td-num">${_fmtComma2(totalMonthly)}</td>
+              <td class="c3-td-num">${_fmtComma2(d.totalEarn)}</td>
+              <td class="c3-td-num">0.00</td>
+              <td class="c3-td-num c3-col-sep">${_fmtComma2(d.totalEarn)}</td>
+              <td class="c3-tot-lbl">Total</td>
+              <td class="c3-td-num">${_fmtComma2(d.totalDed)}</td>
+              <td class="c3-td-num">0.00</td>
+              <td class="c3-td-num">${_fmtComma2(d.totalDed)}</td>
+            </tr>
+          </tfoot>
+        </table>
+
+        <!-- ── NET PAYABLE BAR ── -->
+        <div class="c3-net-bar">
+          <strong>Net Payable &nbsp;&nbsp;:&nbsp; &#8377; &nbsp;${_fmtComma2(d.netPay)} ( ${_esc(netWords)} )</strong>
+        </div>
+
+        <!-- ── FOOTER ATTESTATION ── -->
+        <div class="c3-footer-note">
+          This is a system generated Pay Slip hence does not require any attestation.
+        </div>
+
+      </div>
+    </div>`;
+  }
+
   /* ─────────────────────── FORMAT ROUTER ─────────────────────────────────── */
 
   function renderSingleSlipPage(data, format) {
@@ -806,6 +1002,7 @@ const SalarySlipEngine = (() => {
     if (f === 'modern') return _renderModern(data);
     if (f === 'compact' || f === 'classic') return _renderCompact(data);
     if (f === 'classic2' || f === 'classic-2' || f === 'classic_2') return _renderClassic2(data);
+    if (f === 'classic3' || f === 'classic-3' || f === 'classic_3' || f === 'ycpl' || f === 'vivo' || f === 'ycpl_vivo') return _renderClassic3(data);
     return _renderCorporate(data);
   }
 
@@ -887,6 +1084,25 @@ const SalarySlipEngine = (() => {
       width: 100% !important;
       margin: 0 auto !important;
     }
+    .slip-card-wrapper.fmt-classic3 {
+      padding: 4mm 0 !important;
+      max-width: 100% !important;
+      width: 100% !important;
+      margin: 0 auto !important;
+      border: none !important;
+      box-shadow: none !important;
+      page-break-after: always !important;
+      break-after: page !important;
+    }
+    .slip-card-wrapper.fmt-classic3:last-child {
+      page-break-after: auto !important;
+      break-after: auto !important;
+    }
+    .c3-outer {
+      border: 1px solid #000 !important;
+      box-shadow: none !important;
+      width: 100% !important;
+    }
     .no-print {
       display: none !important;
     }
@@ -928,6 +1144,17 @@ const SalarySlipEngine = (() => {
       margin: 0 auto;
       max-width: 168mm;
       width: 100%;
+    }
+    .slip-card-wrapper.fmt-classic3 {
+      background: #ffffff;
+      width: 100%;
+      max-width: 920px;
+      margin: 0 auto 40px auto;
+      padding: 18px 20px;
+      box-sizing: border-box;
+      box-shadow: 0 6px 26px rgba(0, 0, 0, 0.1);
+      border: 1px solid #cbd5e1;
+      border-radius: 2px;
     }
   }
 
@@ -1842,6 +2069,178 @@ const SalarySlipEngine = (() => {
     margin-top: 36px;
     line-height: 1.45;
   }
+
+  /* ═══════════════════════════════════════════════════════════════
+     5. FORMAT 5: CLASSIC FORMAT 3 (Yingjia Grid Ledger)
+     ═══════════════════════════════════════════════════════════════ */
+  .c3-outer {
+    border: 1px solid #000000;
+    background: #ffffff;
+    color: #000000;
+    font-family: Arial, 'Segoe UI', sans-serif;
+    width: 100%;
+  }
+  .c3-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    padding: 8px 12px 6px 12px;
+    border-bottom: 1px solid #000000;
+    gap: 10px;
+  }
+  .c3-header-spacer {
+    width: 120px;
+    flex-shrink: 0;
+  }
+  .c3-header-center {
+    flex: 1;
+    text-align: center;
+  }
+  .c3-comp-name {
+    font-size: 12.5pt;
+    font-weight: 700;
+    color: #000000;
+    line-height: 1.25;
+    letter-spacing: 0.2px;
+  }
+  .c3-comp-addr {
+    font-size: 8.5pt;
+    font-weight: 700;
+    color: #000000;
+    line-height: 1.3;
+    margin-top: 4px;
+  }
+  .c3-slip-subtitle {
+    font-size: 9.5pt;
+    font-weight: 700;
+    color: #000000;
+    margin-top: 4px;
+  }
+  .c3-header-logo {
+    width: 120px;
+    flex-shrink: 0;
+    display: flex;
+    justify-content: flex-end;
+    align-items: flex-start;
+  }
+  .c3-logo-img {
+    max-height: 44px;
+    max-width: 115px;
+    object-fit: contain;
+    border: 1px solid #d1d5db;
+    padding: 2px;
+    background: #fff;
+  }
+  .c3-logo-text {
+    font-size: 11pt;
+    font-weight: 800;
+    color: #1e3a8a;
+    border: 1px solid #cbd5e1;
+    padding: 4px 8px;
+  }
+  .c3-emp-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 8pt;
+  }
+  .c3-emp-table td {
+    border-bottom: 1px solid #000000;
+    border-right: 1px solid #000000;
+    padding: 3px 5px;
+    vertical-align: middle;
+    line-height: 1.25;
+    color: #000000;
+  }
+  .c3-emp-table td:last-child {
+    border-right: none;
+  }
+  .c3-lbl {
+    font-weight: 700;
+    width: 13%;
+    white-space: nowrap;
+  }
+  .c3-val {
+    font-weight: 400;
+    width: 20.33%;
+    word-break: break-word;
+  }
+  .c3-att-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    padding: 3px 8px;
+    font-size: 8pt;
+    border-bottom: 1px solid #000000;
+    color: #000000;
+    gap: 6px 14px;
+  }
+  .c3-att-row span {
+    white-space: nowrap;
+  }
+  .c3-fin-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 8pt;
+  }
+  .c3-fin-table th,
+  .c3-fin-table td {
+    padding: 3px 5px;
+    line-height: 1.3;
+    color: #000000;
+    vertical-align: middle;
+  }
+  .c3-fin-table thead th {
+    border-bottom: 1px solid #000000;
+    border-right: 1px solid #000000;
+    font-weight: 700;
+    text-align: center;
+    background: #ffffff;
+  }
+  .c3-fin-table thead th.c3-th-name {
+    text-align: center;
+  }
+  .c3-fin-table thead th:last-child,
+  .c3-fin-table tbody td:last-child,
+  .c3-fin-table tfoot td:last-child {
+    border-right: none;
+  }
+  .c3-fin-row td {
+    border-right: 1px solid #000000;
+    height: 19px;
+  }
+  .c3-td-name {
+    text-align: left;
+  }
+  .c3-td-num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .c3-col-sep {
+    border-right: 1px solid #000000 !important;
+  }
+  .c3-tot-row td {
+    border-top: 1px solid #000000;
+    border-bottom: 1px solid #000000;
+    border-right: 1px solid #000000;
+    font-weight: 700;
+    padding: 4px 5px;
+  }
+  .c3-tot-lbl {
+    text-align: center;
+  }
+  .c3-net-bar {
+    padding: 6px 10px;
+    font-size: 9pt;
+    border-bottom: 1px solid #000000;
+    color: #000000;
+  }
+  .c3-footer-note {
+    text-align: center;
+    font-size: 7.5pt;
+    color: #000000;
+    padding: 14px 10px 6px 10px;
+  }
   .fmt-switcher:focus { border-color: #38bdf8; }
   `;
 
@@ -1922,6 +2321,7 @@ ${_CSS_GLOBAL}
   <select class="fmt-switcher" id="slipFormatSelector" onchange="window.__switchSlipFormat(this.value)" title="Change Salary Slip Corporate Format">
     <option value="corporate" ${resolvedFormat === 'corporate' ? 'selected' : ''}>Corporate Standard (Classic Box)</option>
     <option value="classic2"  ${resolvedFormat === 'classic2' || resolvedFormat === 'classic-2' || resolvedFormat === 'classic_2' ? 'selected' : ''}>Classic Format 2</option>
+    <option value="classic3"  ${resolvedFormat === 'classic3' || resolvedFormat === 'classic-3' || resolvedFormat === 'classic_3' || resolvedFormat === 'ycpl' || resolvedFormat === 'vivo' || resolvedFormat === 'ycpl_vivo' ? 'selected' : ''}>YCPL / VIVO</option>
     <option value="modern"    ${resolvedFormat === 'modern'    ? 'selected' : ''}>Modern Corporate (Executive Navy &amp; Emerald)</option>
     <option value="compact"   ${resolvedFormat === 'compact' || resolvedFormat === 'classic' ? 'selected' : ''}>Corporate Compact (Enterprise Slate)</option>
   </select>
@@ -2161,6 +2561,57 @@ ${_CSS_GLOBAL}
       '</div></div>';
   }
 
+  function _renderCls3(data){
+    var c=data.company||{},e=data.employee||{},att=data.attendance||{},earn=data.earnings||[],ded=data.deductions||{items:[],total:0};
+    var U=function(s){return s?String(s).trim().toUpperCase():'';};
+    var RAW=function(s){return s?String(s).trim():'';};
+    var fmtC2=function(n){return(parseFloat(n)||0).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2});};
+    var fmtD2=function(v,fb){if(v===undefined||v===null||v==='')v=fb;var n=parseFloat(v);return isNaN(n)?String(v):n.toFixed(2);};
+    var totalEarn=earn.reduce(function(s,r){return s+(parseFloat(r.salary)||0);},0);
+    var totalMon=earn.reduce(function(s,r){var m=(r&&r.actual!==undefined&&r.actual!=='')?parseFloat(r.actual):parseFloat(r&&r.salary);return s+(isNaN(m)?0:m);},0);
+    var dedItems=ded.items||[];
+    var totalDed=ded.total||(dedItems.reduce(function(s,r){return s+(parseFloat(r.amount)||0);},0));
+    var net=totalEarn-totalDed;
+    var compName=U(c.name)||'COMPANY NAME';
+    var addr=U(c.address)?_esc(U(c.address)).replace(/\n/g,',<br>'):'';
+    var titleMonth=_shortMonth(data.month||'Sep')+' - '+(data.year||new Date().getFullYear());
+    var logoHtml=c.logoData?'<img src="'+c.logoData+'" alt="'+_esc(compName)+'" class="c3-logo-img" />':(c.logoText?'<div class="c3-logo-text">'+_esc(c.logoText)+'</div>':'');
+    var empId=U(e.id),empName=U(e.name),empDesg=U(e.designation),empLoc=RAW(e.location),empDoj=_doj(e.doj),empEsic=U(e.esic),empBank=U(e.bankName),empAc=U(e.acNo),empPan=U(e.pan),empUan=U(e.uan);
+    if(empDoj==='--')empDoj='';
+    var td2=fmtD2(att.totalDays,30),dp2=fmtD2(att.daysPaid,td2),lop2=fmtD2(att.lop,0);
+    var maxR=Math.max(earn.length,dedItems.length,4),rows='';
+    for(var i=0;i<maxR;i++){
+      var er=earn[i],dr=dedItems[i];
+      var erN=er&&er.name?_esc(er.name):'&nbsp;';
+      var erEV=er?((er.salary!==undefined&&er.salary!=='')?parseFloat(er.salary)||0:(parseFloat(er.actual)||0)):null;
+      var erMV=er?((er.actual!==undefined&&er.actual!=='')?parseFloat(er.actual)||0:erEV):null;
+      var erAV=er?(parseFloat(er.arrears)||0):null;
+      var erTV=er?(erEV+erAV):null;
+      var drN=dr&&dr.name?_esc(dr.name):'&nbsp;';
+      var drAV=(dr&&dr.amount!==undefined&&dr.amount!=='')?(parseFloat(dr.amount)||0):null;
+      var drArV=dr?(parseFloat(dr.arrears)||0):null;
+      var drTV=dr?((drAV||0)+drArV):null;
+      rows+='<tr class="c3-fin-row"><td class="c3-td-name">'+erN+'</td><td class="c3-td-num">'+(erMV!==null?_fmt(erMV):'&nbsp;')+'</td><td class="c3-td-num">'+(erEV!==null?_fmt(erEV):'&nbsp;')+'</td><td class="c3-td-num">'+(erAV!==null?_fmt(erAV):'&nbsp;')+'</td><td class="c3-td-num c3-col-sep">'+(erTV!==null?_fmt(erTV):'&nbsp;')+'</td><td class="c3-td-name">'+drN+'</td><td class="c3-td-num">'+(drAV!==null?_fmt(drAV):'&nbsp;')+'</td><td class="c3-td-num">'+(drArV!==null?_fmt(drArV):'&nbsp;')+'</td><td class="c3-td-num">'+(drTV!==null?_fmt(drTV):'&nbsp;')+'</td></tr>';
+    }
+    var netWords=_n2w(Math.max(0,Math.round(net)))+' Only';
+    return '<div class="slip-card-wrapper fmt-classic3"><div class="c3-outer">'+
+      '<div class="c3-header"><div class="c3-header-spacer"></div><div class="c3-header-center"><div class="c3-comp-name">'+_esc(compName)+'</div>'+(addr?'<div class="c3-comp-addr">'+addr+'</div>':'')+'<div class="c3-slip-subtitle">Pay slip for the month of '+_esc(titleMonth)+'</div></div><div class="c3-header-logo">'+logoHtml+'</div></div>'+
+      '<table class="c3-emp-table">'+
+      '<tr><td class="c3-lbl">Employee Code</td><td class="c3-val">'+_esc(empId)+'</td><td class="c3-lbl">Employee Name</td><td class="c3-val">'+_esc(empName)+'</td><td class="c3-lbl">Designation</td><td class="c3-val">'+_esc(empDesg)+'</td></tr>'+
+      '<tr><td class="c3-lbl">Located</td><td class="c3-val">'+_esc(empLoc)+'</td><td class="c3-lbl">Date of Joining</td><td class="c3-val">'+_esc(empDoj)+'</td><td class="c3-lbl">ESIC No</td><td class="c3-val">'+_esc(empEsic)+'</td></tr>'+
+      '<tr><td class="c3-lbl">Bank Name</td><td class="c3-val">'+_esc(empBank)+'</td><td class="c3-lbl">Bank A/c No.</td><td class="c3-val">'+_esc(empAc)+'</td><td class="c3-lbl">PAN No</td><td class="c3-val">'+_esc(empPan)+'</td></tr>'+
+      '<tr><td class="c3-lbl">UAN No</td><td class="c3-val">'+_esc(empUan)+'</td><td class="c3-lbl">&nbsp;</td><td class="c3-val">&nbsp;</td><td class="c3-lbl">&nbsp;</td><td class="c3-val">&nbsp;</td></tr>'+
+      '</table>'+
+      '<div class="c3-att-row"><span><strong>Month Day :</strong> '+td2+'</span><span><strong>Working Days :</strong> '+dp2+'</span><span><strong>On Duty/Tour :</strong> 0.00</span><span><strong>Holiday :</strong> 0.00</span><span><strong>Week off :</strong> 0.00</span><span><strong>Paid days :</strong> '+dp2+'</span></div>'+
+      '<div class="c3-att-row"><span><strong>Absent Days :</strong> 0.00</span><span><strong>Paid Leave :</strong> 0.00</span><span><strong>Unpaid Leave :</strong> '+lop2+'</span><span><strong>Arrear Month :</strong> &nbsp;</span><span><strong>Arrear Days :</strong> 0.00</span></div>'+
+      '<div class="c3-att-row"><span><strong>Late Days :</strong> 0.00</span><span><strong>OT Hours :</strong> 0.00</span><span><strong>W. OT Hours</strong> &nbsp; 0.00</span><span><strong>H. OT Hours</strong> &nbsp; 0.00</span><span><strong>Gate Pass Days :</strong> 0.00</span></div>'+
+      '<table class="c3-fin-table"><thead><tr><th class="c3-th-name">Salary Components</th><th class="c3-th-num">Monthly<br>Amount</th><th class="c3-th-num">Earning<br>Amount</th><th class="c3-th-num">Arrears<br>Amount</th><th class="c3-th-num c3-col-sep">Total</th><th class="c3-th-name">Deduction</th><th class="c3-th-num">Deduction<br>Amount</th><th class="c3-th-num">Arrears<br>Amount</th><th class="c3-th-num">Total</th></tr></thead>'+
+      '<tbody>'+rows+'</tbody><tfoot><tr class="c3-tot-row"><td class="c3-tot-lbl">Total (Gross Salary)</td><td class="c3-td-num">'+fmtC2(totalMon)+'</td><td class="c3-td-num">'+fmtC2(totalEarn)+'</td><td class="c3-td-num">0.00</td><td class="c3-td-num c3-col-sep">'+fmtC2(totalEarn)+'</td><td class="c3-tot-lbl">Total</td><td class="c3-td-num">'+fmtC2(totalDed)+'</td><td class="c3-td-num">0.00</td><td class="c3-td-num">'+fmtC2(totalDed)+'</td></tr></tfoot></table>'+
+      '<div class="c3-net-bar"><strong>Net Payable &nbsp;&nbsp;:&nbsp; &#8377; &nbsp;'+fmtC2(net)+' ( '+_esc(netWords)+' )</strong></div>'+
+      '<div class="c3-footer-note">This is a system generated Pay Slip hence does not require any attestation.</div>'+
+      '</div></div>';
+  }
+
   window.__switchSlipFormat = function(fmt) {
     var wrap = document.getElementById('slipWrap');
     if (!wrap) return;
@@ -2169,6 +2620,7 @@ ${_CSS_GLOBAL}
       if (f === 'modern') return _renderMod(d);
       if (f === 'compact' || f === 'classic') return _renderCls(d);
       if (f === 'classic2' || f === 'classic-2' || f === 'classic_2') return _renderCls2(d);
+      if (f === 'classic3' || f === 'classic-3' || f === 'classic_3' || f === 'ycpl' || f === 'vivo' || f === 'ycpl_vivo') return _renderCls3(d);
       return _renderCorp(d);
     }).join('\n');
   };

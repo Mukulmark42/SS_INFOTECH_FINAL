@@ -6717,6 +6717,9 @@ Tax & Financial Consultancy Services`);
     }
   }
 
+  let _userDeletedPf = false;
+  let _userDeletedEsic = false;
+
   function _isPfApplicable() {
     const sel = document.getElementById('ss-pf-applicable')?.value || 'auto';
     if (sel === 'yes') return true;
@@ -6725,27 +6728,40 @@ Tax & Financial Consultancy Services`);
     return uan.length > 0;
   }
 
+  function _isEsicApplicable() {
+    const sel = document.getElementById('ss-esic-applicable')?.value || 'auto';
+    if (sel === 'yes') return true;
+    if (sel === 'no') return false;
+    const esic = (document.getElementById('ss-emp-esic')?.value || '').trim();
+    return esic.length > 0;
+  }
+
   function _calcAutoBreakdownFromNet(desiredNet, cityType) {
     const isPf = _isPfApplicable();
+    const isEsic = _isEsicApplicable();
     const hraRate = cityType === 'metro' ? 0.50 : 0.40;
     const basicRate = 0.60; // 60% Basic ensures HRA (30%/24%) > Special Allowance (10%/16%)
 
-    // When PF is applicable: PF = 12% of Basic = 0.12 * 0.60 * Gross = 0.072 * Gross
-    // Net = Gross - PF = Gross * (1 - 0.072) = 0.928 * Gross
-    // Therefore Gross = Net / 0.928
+    // When PF is applicable: PF = 12% of Basic = 0.072 * Gross
+    // When ESIC is applicable: ESIC = 0.75% of Gross = 0.0075 * Gross (ceil to next rupee)
     const pfFactor = isPf ? (basicRate * 0.12) : 0;
-    let gross = isPf ? Math.round(desiredNet / (1 - pfFactor)) : Math.round(desiredNet);
+    const esicFactor = isEsic ? 0.0075 : 0;
+    const dedFactor = pfFactor + esicFactor;
+
+    let gross = dedFactor > 0 ? Math.round(desiredNet / (1 - dedFactor)) : Math.round(desiredNet);
     let basic = Math.round(gross * basicRate);
     let pf = isPf ? Math.round(basic * 0.12) : 0;
+    let esic = (isEsic && gross > 0) ? Math.ceil(gross * 0.0075) : 0;
 
     // Rupee precision convergence to ensure exact net matching
-    let diff = desiredNet - (gross - pf);
+    let diff = desiredNet - (gross - (pf + esic));
     let guard = 0;
-    while (diff !== 0 && guard < 10) {
+    while (diff !== 0 && guard < 15) {
       gross += diff;
       basic = Math.round(gross * basicRate);
       pf = isPf ? Math.round(basic * 0.12) : 0;
-      diff = desiredNet - (gross - pf);
+      esic = (isEsic && gross > 0) ? Math.ceil(gross * 0.0075) : 0;
+      diff = desiredNet - (gross - (pf + esic));
       guard++;
     }
 
@@ -6760,10 +6776,10 @@ Tax & Financial Consultancy Services`);
       special = gross - basic - hra;
     }
 
-    const totalDed = pf;
+    const totalDed = pf + esic;
     const net = gross - totalDed;
 
-    return { gross, basic, hra, special, pf, totalDed, net };
+    return { gross, basic, hra, special, pf, esic, totalDed, net };
   }
   const _calcAutoBreakdown = _calcAutoBreakdownFromNet;
 
@@ -6773,7 +6789,7 @@ Tax & Financial Consultancy Services`);
     const cityType = document.getElementById('ss-city-type')?.value || 'metro';
 
     if (netVal <= 0) {
-      ['ss-auto-gross','ss-auto-basic','ss-auto-hra','ss-auto-special','ss-auto-pf','ss-auto-net'].forEach(id => {
+      ['ss-auto-gross','ss-auto-basic','ss-auto-hra','ss-auto-special','ss-auto-pf','ss-auto-esic','ss-auto-net'].forEach(id => {
         const el = document.getElementById(id); if (el) el.textContent = '₹ 0';
       });
       return;
@@ -6787,6 +6803,8 @@ Tax & Financial Consultancy Services`);
     document.getElementById('ss-auto-hra').textContent = fmt(b.hra);
     document.getElementById('ss-auto-special').textContent = fmt(b.special);
     document.getElementById('ss-auto-pf').textContent = fmt(b.pf);
+    const esicEl = document.getElementById('ss-auto-esic');
+    if (esicEl) esicEl.textContent = fmt(b.esic);
     document.getElementById('ss-auto-net').textContent = fmt(b.net);
   }
 
@@ -6795,6 +6813,8 @@ Tax & Financial Consultancy Services`);
     const desiredNet = parseFloat(netInput?.value) || 0;
     if (desiredNet <= 0) { alert('Enter desired net salary first.'); return; }
     const cityType = document.getElementById('ss-city-type')?.value || 'metro';
+    _userDeletedPf = false;
+    _userDeletedEsic = false;
     const b = _calcAutoBreakdownFromNet(desiredNet, cityType);
 
     // Set earnings
@@ -6816,61 +6836,111 @@ Tax & Financial Consultancy Services`);
         <input type="number" class="form-control form-control-sm ss-earning-salary" value="${b.special}" min="0" oninput="App.calcSlipNet()" placeholder="Salary" />
       </div>`;
 
-    // Set deductions: only deduct Employee PF when UAN is entered / PF applicable
+    // Set deductions: Employee PF (when UAN/PF applies) and Employee ESIC (when ESIC applies)
     const dedContainer = document.getElementById('ss-deductions-list');
     let dedHtml = '';
     if (b.pf > 0) {
       dedHtml += `
       <div class="ss-ded-row" data-type="pf">
         <input type="text" class="form-control form-control-sm" value="Employee PF" readonly />
-        <input type="number" class="form-control form-control-sm ss-deduction-amt" value="${b.pf}" min="0" oninput="App.calcSlipNet()" placeholder="Deducted" />
-        <button class="btn btn-sm btn-outline-danger" onclick="this.closest('.ss-ded-row').remove();App.calcSlipNet()"><i class="bi bi-trash"></i></button>
+        <input type="number" class="form-control form-control-sm ss-deduction-amt" value="${b.pf}" min="0" oninput="this.dataset.manualEdit='1';App.calcSlipNet(true)" placeholder="Deducted" />
+        <button class="btn btn-sm btn-outline-danger" onclick="App.removeStatutoryDedRow(this,'pf')"><i class="bi bi-trash"></i></button>
+      </div>`;
+    }
+    if (b.esic > 0) {
+      dedHtml += `
+      <div class="ss-ded-row" data-type="esic">
+        <input type="text" class="form-control form-control-sm" value="Employee ESIC" readonly />
+        <input type="number" class="form-control form-control-sm ss-deduction-amt" value="${b.esic}" min="0" oninput="this.dataset.manualEdit='1';App.calcSlipNet(true)" placeholder="Deducted" />
+        <button class="btn btn-sm btn-outline-danger" onclick="App.removeStatutoryDedRow(this,'esic')"><i class="bi bi-trash"></i></button>
       </div>`;
     }
     dedContainer.innerHTML = dedHtml;
 
-    calcSlipNet();
+    calcSlipNet(true);
 
     // Switch to manual mode and navigate to Tab 5 (Earnings and deduction tab)
     setSlipMode('manual');
     switchSlipTab(5);
   }
 
-  function onSlipUanChange() {
-    previewSlipAuto();
-    const isPf = _isPfApplicable();
+  function removeStatutoryDedRow(btn, type) {
+    if (type === 'pf') _userDeletedPf = true;
+    if (type === 'esic') _userDeletedEsic = true;
+    btn.closest('.ss-ded-row')?.remove();
+    calcSlipNet(true);
+  }
+
+  function _getSlipEarningsTotals() {
+    const earnRows = document.querySelectorAll('#ss-earnings-list .ss-earn-row');
+    let totalEarn = 0;
+    let basicVal = 0;
+    earnRows.forEach((row, idx) => {
+      const inputs = row.querySelectorAll('input');
+      const sal = parseFloat(inputs[2]?.value) || 0;
+      totalEarn += sal;
+      const name = (inputs[0]?.value || '').toLowerCase();
+      if (row.dataset.type === 'basic' || name === 'basic' || name === 'basic salary' || (idx === 0 && basicVal === 0)) {
+        basicVal = sal;
+      }
+    });
+    return { totalEarn, basicVal };
+  }
+
+  function _syncStatutoryDeductionRow(type) {
     const dedContainer = document.getElementById('ss-deductions-list');
     if (!dedContainer) return;
-    const pfRow = dedContainer.querySelector('.ss-ded-row[data-type="pf"]');
 
-    if (isPf) {
-      const basicInput = document.querySelector('#ss-earnings-list .ss-earn-row[data-type="basic"] .ss-earning-salary') ||
-                         document.querySelector('#ss-earnings-list .ss-earn-row .ss-earning-salary');
-      const basicVal = basicInput ? (parseFloat(basicInput.value) || 0) : 0;
-      const pfAmt = basicVal > 0 ? Math.round(basicVal * 0.12) : 0;
+    const isPf = type === 'pf';
+    const applicable = isPf ? _isPfApplicable() : _isEsicApplicable();
+    const userDeleted = isPf ? _userDeletedPf : _userDeletedEsic;
+    const selectId = isPf ? 'ss-pf-applicable' : 'ss-esic-applicable';
+    const label = isPf ? 'Employee PF' : 'Employee ESIC';
+    const row = dedContainer.querySelector(`.ss-ded-row[data-type="${type}"]`);
 
-      if (pfRow) {
-        const amtInput = pfRow.querySelector('.ss-deduction-amt');
-        if (amtInput && (!amtInput.value || parseFloat(amtInput.value) === 0) && pfAmt > 0) {
-          amtInput.value = pfAmt;
+    if (applicable) {
+      if (userDeleted && !row) return;
+      const { totalEarn, basicVal } = _getSlipEarningsTotals();
+      const amt = isPf
+        ? (basicVal > 0 ? Math.round(basicVal * 0.12) : 0)
+        : (totalEarn > 0 ? Math.ceil(totalEarn * 0.0075) : 0);
+
+      if (row) {
+        const amtInput = row.querySelector('.ss-deduction-amt');
+        if (amtInput && amtInput.dataset.manualEdit !== '1' && amt > 0) {
+          amtInput.value = amt;
         }
-      } else if (pfAmt > 0) {
+      } else if (amt > 0) {
         const newRow = document.createElement('div');
         newRow.className = 'ss-ded-row';
-        newRow.dataset.type = 'pf';
+        newRow.dataset.type = type;
         newRow.innerHTML = `
-          <input type="text" class="form-control form-control-sm" value="Employee PF" readonly />
-          <input type="number" class="form-control form-control-sm ss-deduction-amt" value="${pfAmt}" min="0" oninput="App.calcSlipNet()" placeholder="Deducted" />
-          <button class="btn btn-sm btn-outline-danger" onclick="this.closest('.ss-ded-row').remove();App.calcSlipNet()"><i class="bi bi-trash"></i></button>`;
-        dedContainer.prepend(newRow);
+          <input type="text" class="form-control form-control-sm" value="${label}" readonly />
+          <input type="number" class="form-control form-control-sm ss-deduction-amt" value="${amt}" min="0" oninput="this.dataset.manualEdit='1';App.calcSlipNet(true)" placeholder="Deducted" />
+          <button class="btn btn-sm btn-outline-danger" onclick="App.removeStatutoryDedRow(this,'${type}')"><i class="bi bi-trash"></i></button>`;
+        if (isPf) dedContainer.prepend(newRow);
+        else dedContainer.appendChild(newRow);
       }
     } else {
-      const selVal = document.getElementById('ss-pf-applicable')?.value || 'auto';
-      if (selVal === 'auto' && pfRow) {
-        pfRow.remove();
+      const selVal = document.getElementById(selectId)?.value || 'auto';
+      if ((selVal === 'auto' || selVal === 'no') && row) {
+        row.remove();
       }
     }
-    calcSlipNet();
+  }
+
+  function onSlipUanChange() {
+    _userDeletedPf = false;
+    previewSlipAuto();
+    _syncStatutoryDeductionRow('pf');
+    calcSlipNet(true);
+  }
+
+  function onSlipEsicChange() {
+    _userDeletedEsic = false;
+    previewSlipAuto();
+    _syncStatutoryDeductionRow('esic');
+    calcSlipNet(true);
   }
 
   // ── Salary Slip Multi-Month State & Logic ───────────────────
@@ -7388,17 +7458,21 @@ Tax & Financial Consultancy Services`);
     if (cust.deductions && cust.deductions.length) {
       const container = document.getElementById('ss-deductions-list');
       if (container) {
-        container.innerHTML = cust.deductions.map(dr => `
-          <div class="ss-ded-row">
+        container.innerHTML = cust.deductions.map(dr => {
+          const dn = (dr.name || '').toLowerCase();
+          const dtype = dn.includes('esic') ? ' data-type="esic"' : (dn.includes('pf') ? ' data-type="pf"' : '');
+          return `
+          <div class="ss-ded-row"${dtype}>
             <input type="text" class="form-control form-control-sm" value="${_esc(dr.name)}" readonly />
-            <input type="number" class="form-control form-control-sm ss-deduction-amt" value="${dr.amount || 0}" min="0" oninput="App.calcSlipNet()" placeholder="Deducted" />
-            <button class="btn btn-sm btn-outline-danger" onclick="this.closest('.ss-ded-row').remove();App.calcSlipNet()"><i class="bi bi-trash"></i></button>
-          </div>`).join('');
+            <input type="number" class="form-control form-control-sm ss-deduction-amt" value="${dr.amount || 0}" min="0" data-manual-edit="1" oninput="this.dataset.manualEdit='1';App.calcSlipNet(true)" placeholder="Deducted" />
+            <button class="btn btn-sm btn-outline-danger" onclick="this.closest('.ss-ded-row').remove();App.calcSlipNet(true)"><i class="bi bi-trash"></i></button>
+          </div>`;
+        }).join('');
       }
     }
 
     setSlipMode('manual');
-    calcSlipNet();
+    calcSlipNet(true);
 
     navTo('salary-slip');
     switchSlipTab(1);
@@ -7663,15 +7737,19 @@ Tax & Financial Consultancy Services`);
     // Load deductions
     if (r.deductions && r.deductions.length) {
       const container = document.getElementById('ss-deductions-list');
-      container.innerHTML = r.deductions.map(dr => `
-        <div class="ss-ded-row">
+      container.innerHTML = r.deductions.map(dr => {
+        const dn = (dr.name || '').toLowerCase();
+        const dtype = dn.includes('esic') ? ' data-type="esic"' : (dn.includes('pf') ? ' data-type="pf"' : '');
+        return `
+        <div class="ss-ded-row"${dtype}>
           <input type="text" class="form-control form-control-sm" value="${_esc(dr.name)}" readonly />
-          <input type="number" class="form-control form-control-sm ss-deduction-amt" value="${dr.amount || 0}" min="0" oninput="App.calcSlipNet()" placeholder="Deducted" />
-          <button class="btn btn-sm btn-outline-danger" onclick="this.closest('.ss-ded-row').remove();App.calcSlipNet()"><i class="bi bi-trash"></i></button>
-        </div>`).join('');
+          <input type="number" class="form-control form-control-sm ss-deduction-amt" value="${dr.amount || 0}" min="0" data-manual-edit="1" oninput="this.dataset.manualEdit='1';App.calcSlipNet(true)" placeholder="Deducted" />
+          <button class="btn btn-sm btn-outline-danger" onclick="this.closest('.ss-ded-row').remove();App.calcSlipNet(true)"><i class="bi bi-trash"></i></button>
+        </div>`;
+      }).join('');
     }
     setSlipMode('manual');
-    calcSlipNet();
+    calcSlipNet(true);
     // Restore format selection
     const fmtVal = r.format || 'corporate';
     ['ss-format', 'ss-format-summary'].forEach(fId => {
@@ -7790,7 +7868,11 @@ Tax & Financial Consultancy Services`);
     };
   }
 
-  function calcSlipNet() {
+  function calcSlipNet(fromDeduction = false) {
+    if (!fromDeduction && !_isRestoringDraft) {
+      _syncStatutoryDeductionRow('pf');
+      _syncStatutoryDeductionRow('esic');
+    }
     const earnRows = document.querySelectorAll('#ss-earnings-list .ss-earn-row');
     let totalEarn = 0;
     earnRows.forEach(row => {
@@ -7839,17 +7921,20 @@ Tax & Financial Consultancy Services`);
     const amt = document.getElementById('ss-new-ded-amt')?.value || '0';
     if (!name) return;
     const container = document.getElementById('ss-deductions-list');
+    const dn = name.toLowerCase();
     const row = document.createElement('div');
     row.className = 'ss-ded-row';
+    if (dn.includes('esic')) row.dataset.type = 'esic';
+    else if (dn.includes('pf')) row.dataset.type = 'pf';
     row.innerHTML = `
       <input type="text" class="form-control form-control-sm" value="${_esc(name)}" readonly />
-      <input type="number" class="form-control form-control-sm ss-deduction-amt" value="${amt}" min="0" oninput="App.calcSlipNet()" placeholder="Deducted" />
-      <button class="btn btn-sm btn-outline-danger" onclick="this.closest('.ss-ded-row').remove();App.calcSlipNet()"><i class="bi bi-trash"></i></button>`;
+      <input type="number" class="form-control form-control-sm ss-deduction-amt" value="${amt}" min="0" data-manual-edit="1" oninput="this.dataset.manualEdit='1';App.calcSlipNet(true)" placeholder="Deducted" />
+      <button class="btn btn-sm btn-outline-danger" onclick="this.closest('.ss-ded-row').remove();App.calcSlipNet(true)"><i class="bi bi-trash"></i></button>`;
     container.appendChild(row);
     ['ss-new-ded-name','ss-new-ded-amt'].forEach(id => {
       const el = document.getElementById(id); if (el) el.value = '';
     });
-    calcSlipNet();
+    calcSlipNet(true);
   }
 
   function resetSlipForm() {
@@ -7871,7 +7956,11 @@ Tax & Financial Consultancy Services`);
     if (netInput) netInput.value = '';
     document.getElementById('ss-city-type').value = 'metro';
     document.getElementById('ss-pf-applicable').value = 'auto';
-    ['ss-auto-gross','ss-auto-basic','ss-auto-hra','ss-auto-special','ss-auto-pf','ss-auto-net'].forEach(id => {
+    const esicAppEl = document.getElementById('ss-esic-applicable');
+    if (esicAppEl) esicAppEl.value = 'auto';
+    _userDeletedPf = false;
+    _userDeletedEsic = false;
+    ['ss-auto-gross','ss-auto-basic','ss-auto-hra','ss-auto-special','ss-auto-pf','ss-auto-esic','ss-auto-net'].forEach(id => {
       const el = document.getElementById(id); if (el) el.textContent = '₹ 0';
     });
     setSlipMode('auto');
@@ -7886,7 +7975,7 @@ Tax & Financial Consultancy Services`);
       const el = document.getElementById(id);
       if (el) el.value = 'corporate';
     });
-    calcSlipNet();
+    calcSlipNet(true);
     _slipDraftDirty = false;
     switchSlipTab(1, { silentDraft: true });
     if (!_isRestoringDraft) _scheduleWorkspaceDraftSave({ immediate: true });
@@ -9663,7 +9752,7 @@ Tax & Financial Consultancy Services`);
     addNatureCode, removeNatureCode, editNatureCode, saveEditNatureCode, filterNatureCodes, addPresetNatureCodes,
     addSlipCompany, removeSlipCompany, editSlipCompany, saveEditSlipCompany, _renderSlipCompanies,
     previewAutoLogo, autoGenSlipLogo, uploadSlipLogo, autoGenEditSlipLogo, uploadEditSlipLogo,
-    setSlipMode, previewSlipAuto, applyAutoFill, onSlipUanChange,
+    setSlipMode, previewSlipAuto, applyAutoFill, onSlipUanChange, onSlipEsicChange, removeStatutoryDedRow,
     switchSlipTab, nextSlipTab, prevSlipTab,
     toggleSlipMonth, selectSlipMonthsPreset, getSelectedSlipMonths,
     calcSlipNet, addSlipEarning, addSlipDeduction, resetSlipForm, saveSlipEmployee, generateSalarySlip,
