@@ -133,6 +133,15 @@ assert.ok(fullHtml.includes('YCPL / VIVO'), 'Format switcher includes YCPL / VIV
 assert.ok(fullHtml.includes('_renderCls3'), 'Embedded switcher includes _renderCls3');
 console.log('✓ Standalone printable HTML & interactive format switcher support YCPL / VIVO');
 
+// 8. Refined A4 page margins & fixed-layout columns
+assert.ok(fullHtml.includes('padding: 18mm 14mm 20mm 14mm'), 'Screen preview has A4 page margins (18mm top, 14mm side, 20mm bottom)');
+assert.ok(fullHtml.includes('max-width: 210mm'), 'Screen preview matches A4 sheet width (210mm)');
+assert.ok(fullHtml.includes('padding: 8mm 4mm 10mm 4mm !important'), 'Print mode adds balanced extra margins inside @page bounds');
+assert.ok(fullHtml.includes('max-width: 174mm !important'), 'Print mode caps .c3-outer within safe A4 printable width (174mm)');
+assert.ok(singleHtml.includes('<colgroup>'), '9-column financial ledger declares explicit colgroup widths');
+assert.ok(fullHtml.includes('table-layout: fixed'), 'Tables use fixed layout for predictable column widths');
+console.log('✓ Refined YCPL / VIVO A4 page margins & fixed-width table layout verified');
+
 console.log('\n=========================================');
 console.log('ALL CLASSIC FORMAT 3 PAYSLIP TESTS PASSED!');
 console.log('=========================================\n');
