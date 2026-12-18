@@ -3,7 +3,7 @@
  * SALARY SLIP ENGINE – Multi-Format Corporate Payslip Generator
  * 
  * Supports 3 distinctive Corporate Payslip Formats:
- *   1. corporate - "Corporate Standard (Classic Box)"
+ *   1. corporate - "Hullect Format"
  *                  Traditional high-contrast 2px border, classic royal blue accent,
  *                  6-row 2-column employee matrix, 5-column financial grid.
  *   2. modern    - "Modern Corporate (Executive Navy & Emerald)"
@@ -1011,7 +1011,7 @@ const SalarySlipEngine = (() => {
     const f = (format || data.format || 'corporate').toLowerCase();
     if (f === 'modern') return _renderModern(data);
     if (f === 'compact' || f === 'classic') return _renderCompact(data);
-    if (f === 'classic2' || f === 'classic-2' || f === 'classic_2') return _renderClassic2(data);
+    if (f === 'classic2' || f === 'classic-2' || f === 'classic_2' || f === 'classic_format' || f === 'classic-format') return _renderClassic2(data);
     if (f === 'classic3' || f === 'classic-3' || f === 'classic_3' || f === 'ycpl' || f === 'vivo' || f === 'ycpl_vivo') return _renderClassic3(data);
     return _renderCorporate(data);
   }
@@ -1047,9 +1047,10 @@ const SalarySlipEngine = (() => {
     }
     .slip-card-wrapper {
       box-shadow: none !important;
-      margin: 0 !important;
-      padding: 0 !important;
-      max-width: 100% !important;
+      margin: 0 auto !important;
+      padding: 6mm 4mm 8mm 4mm !important;
+      max-width: 182mm !important;
+      width: 100% !important;
       page-break-after: always !important;
       break-after: page !important;
     }
@@ -1060,15 +1061,26 @@ const SalarySlipEngine = (() => {
     .payslip-outer-box {
       border: 2px solid #000 !important;
       box-shadow: none !important;
+      min-height: auto !important;
+      width: 100% !important;
+      max-width: 174mm !important;
       margin: 0 auto !important;
     }
     .mod-outer {
       border: 1px solid #94a3b8 !important;
       box-shadow: none !important;
+      min-height: auto !important;
+      width: 100% !important;
+      max-width: 174mm !important;
+      margin: 0 auto !important;
     }
     .cls-outer {
       border: 1px solid #94a3b8 !important;
       box-shadow: none !important;
+      min-height: auto !important;
+      width: 100% !important;
+      max-width: 174mm !important;
+      margin: 0 auto !important;
     }
     .slip-card-wrapper.fmt-classic2 {
       padding: 10mm 0 15mm 0 !important;
@@ -1135,10 +1147,23 @@ const SalarySlipEngine = (() => {
       margin: 0 auto 80px auto;
     }
     .slip-card-wrapper {
-      background: #fff;
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.12);
-      padding: 2px;
-      border-radius: 4px;
+      background: #ffffff;
+      width: 100%;
+      max-width: 210mm;
+      margin: 0 auto 40px auto;
+      padding: 16mm 18mm 18mm 18mm;
+      box-sizing: border-box;
+      box-shadow: 0 4px 25px rgba(0, 0, 0, 0.09);
+      border: 1px solid #cbd5e1;
+      border-radius: 2px;
+    }
+    .slip-card-wrapper .payslip-outer-box,
+    .slip-card-wrapper .mod-outer,
+    .slip-card-wrapper .cls-outer {
+      min-height: auto;
+      max-width: 174mm;
+      width: 100%;
+      margin: 0 auto;
     }
     .slip-card-wrapper.fmt-classic2 {
       background: #ffffff;
@@ -1175,6 +1200,70 @@ const SalarySlipEngine = (() => {
       max-width: 182mm;
       width: 100%;
     }
+  }
+
+  /* ── DIRECT PDF EXPORT (html2pdf / WhatsApp PDF) ── */
+  .ss-pdf-root {
+    background: #ffffff !important;
+    color: #0f172a;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 180mm !important;
+    max-width: 180mm !important;
+    box-sizing: border-box !important;
+  }
+  .ss-pdf-root .slip-multi-wrap {
+    display: block !important;
+    gap: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    max-width: 180mm !important;
+  }
+  .ss-pdf-root .slip-card-wrapper {
+    box-shadow: none !important;
+    border: none !important;
+    border-radius: 0 !important;
+    width: 100% !important;
+    max-width: 180mm !important;
+    min-height: auto !important;
+    margin: 0 !important;
+    padding: 1px !important;
+    background: #ffffff !important;
+    box-sizing: border-box !important;
+  }
+  .ss-pdf-root .slip-card-wrapper + .slip-card-wrapper {
+    page-break-before: always !important;
+    break-before: page !important;
+  }
+  .ss-pdf-root .slip-card-wrapper.fmt-classic2 {
+    min-height: auto !important;
+    border: none !important;
+    padding: 4mm 5mm !important;
+  }
+  .ss-pdf-root .slip-card-wrapper.fmt-classic2 .c2-outer {
+    max-width: 168mm !important;
+    width: 100% !important;
+    margin: 0 auto !important;
+  }
+  .ss-pdf-root .slip-card-wrapper.fmt-classic3 {
+    min-height: auto !important;
+    border: none !important;
+    padding: 2mm 2mm !important;
+  }
+  .ss-pdf-root .slip-card-wrapper.fmt-classic3 .c3-outer {
+    max-width: 174mm !important;
+    width: 100% !important;
+    margin: 0 auto !important;
+  }
+  .ss-pdf-root .payslip-outer-box,
+  .ss-pdf-root .mod-outer,
+  .ss-pdf-root .cls-outer {
+    min-height: auto !important;
+    width: 100% !important;
+    max-width: 178mm !important;
+    margin: 0 auto !important;
+    box-shadow: none !important;
   }
 
   /* ═══════════════════════════════════════════════════════════════
@@ -1870,6 +1959,21 @@ const SalarySlipEngine = (() => {
     transition: background 0.15s ease;
   }
   .btn-print:hover { background: #005a9e; }
+  .btn-whatsapp {
+    background: #16a34a;
+    color: #fff;
+    border: none;
+    padding: 8px 16px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 0.15s ease;
+  }
+  .btn-whatsapp:hover { background: #15803d; }
   .btn-close-slip {
     background: #334155;
     color: #fff;
@@ -2305,7 +2409,8 @@ const SalarySlipEngine = (() => {
         acNo: d.employee?.acNo || '',
         ifsc: d.employee?.ifsc || '',
         pfNo: d.employee?.pfNo || d.employee?.pf || '',
-        gender: d.employee?.gender || d.employee?.sex || 'Male'
+        gender: d.employee?.gender || d.employee?.sex || 'Male',
+        mobile: d.employee?.mobile || d.employee?.phone || ''
       },
       attendance: {
         totalDays: d.attendance?.totalDays ?? '30',
@@ -2325,6 +2430,7 @@ const SalarySlipEngine = (() => {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>${_esc(title)}</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
 <style>
 ${_CSS_GLOBAL}
 </style>
@@ -2338,13 +2444,14 @@ ${_CSS_GLOBAL}
 <div class="slip-print-bar no-print">
   <span class="fmt-select-label">Format:</span>
   <select class="fmt-switcher" id="slipFormatSelector" onchange="window.__switchSlipFormat(this.value)" title="Change Salary Slip Corporate Format">
-    <option value="corporate" ${resolvedFormat === 'corporate' ? 'selected' : ''}>Corporate Standard (Classic Box)</option>
-    <option value="classic2"  ${resolvedFormat === 'classic2' || resolvedFormat === 'classic-2' || resolvedFormat === 'classic_2' ? 'selected' : ''}>Classic Format 2</option>
+    <option value="corporate" ${resolvedFormat === 'corporate' || resolvedFormat === 'hullect' || resolvedFormat === 'hullect_format' || resolvedFormat === 'hullect-format' ? 'selected' : ''}>Hullect Format</option>
+    <option value="classic2"  ${resolvedFormat === 'classic2' || resolvedFormat === 'classic-2' || resolvedFormat === 'classic_2' || resolvedFormat === 'classic_format' || resolvedFormat === 'classic-format' ? 'selected' : ''}>Classic Format</option>
     <option value="classic3"  ${resolvedFormat === 'classic3' || resolvedFormat === 'classic-3' || resolvedFormat === 'classic_3' || resolvedFormat === 'ycpl' || resolvedFormat === 'vivo' || resolvedFormat === 'ycpl_vivo' ? 'selected' : ''}>YCPL / VIVO</option>
     <option value="modern"    ${resolvedFormat === 'modern'    ? 'selected' : ''}>Modern Corporate (Executive Navy &amp; Emerald)</option>
     <option value="compact"   ${resolvedFormat === 'compact' || resolvedFormat === 'classic' ? 'selected' : ''}>Corporate Compact (Enterprise Slate)</option>
   </select>
   <button class="btn-print" onclick="window.print()">${isMulti ? `Print All (${list.length}) Payslips` : 'Print Payslip'}</button>
+  <button class="btn-whatsapp" onclick="window.__shareSlipWhatsApp()" title="Generate Payslip PDF &amp; Share on WhatsApp"><svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M13.601 2.326A7.85 7.85 0 0 0 7.994 0C3.627 0 .068 3.558.064 7.926c0 1.399.366 2.76 1.057 3.965L0 16l4.204-1.102a7.9 7.9 0 0 0 3.79.965h.004c4.368 0 7.926-3.558 7.93-7.93A7.9 7.9 0 0 0 13.6 2.326zM7.994 14.521a6.6 6.6 0 0 1-3.356-.92l-.24-.144-2.494.654.666-2.433-.156-.251a6.56 6.56 0 0 1-1.007-3.505c0-3.626 2.957-6.584 6.591-6.584a6.56 6.56 0 0 1 4.66 1.931 6.56 6.56 0 0 1 1.928 4.66c-.004 3.639-2.961 6.592-6.592 6.592m3.615-4.934c-.197-.1-1.17-.578-1.353-.646-.182-.065-.315-.1-.445.099-.133.197-.513.646-.627.775-.114.133-.232.148-.43.05-.197-.1-.836-.308-1.592-.985-.59-.525-.985-1.175-1.103-1.372-.114-.198-.011-.304.088-.403.087-.088.197-.232.296-.346.1-.114.133-.198.198-.33.065-.134.034-.248-.015-.347-.05-.1-.445-1.076-.612-1.47-.16-.389-.323-.335-.445-.34-.114-.007-.247-.007-.38-.007a.73.73 0 0 0-.529.247c-.182.198-.691.677-.691 1.654s.71 1.916.81 2.049c.098.133 1.394 2.132 3.383 2.992.47.205.84.326 1.129.418.475.152.904.129 1.246.08.38-.058 1.171-.48 1.338-.943.164-.464.164-.86.114-.943-.049-.084-.182-.133-.38-.232"/></svg>WhatsApp PDF</button>
   <button class="btn-close-slip" onclick="window.close()">Close</button>
 </div>
 
@@ -2638,10 +2745,133 @@ ${_CSS_GLOBAL}
       var f = (fmt || 'corporate').toLowerCase();
       if (f === 'modern') return _renderMod(d);
       if (f === 'compact' || f === 'classic') return _renderCls(d);
-      if (f === 'classic2' || f === 'classic-2' || f === 'classic_2') return _renderCls2(d);
+      if (f === 'classic2' || f === 'classic-2' || f === 'classic_2' || f === 'classic_format' || f === 'classic-format') return _renderCls2(d);
       if (f === 'classic3' || f === 'classic-3' || f === 'classic_3' || f === 'ycpl' || f === 'vivo' || f === 'ycpl_vivo') return _renderCls3(d);
       return _renderCorp(d);
     }).join('\n');
+  };
+
+  window.__shareSlipWhatsApp = function() {
+    if (!_slipsData || !_slipsData.length) return;
+    var fNum = function(n){ return (parseFloat(n)||0).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2}); };
+    var first = _slipsData[0] || {};
+    var emp = first.employee || {};
+    var comp = first.company || {};
+    var lines = [];
+    if (_slipsData.length === 1) {
+      var d = first;
+      var earn = (d.earnings || []).reduce(function(s,r){ return s+(parseFloat(r.salary)||0); }, 0);
+      var dedItems = (d.deductions && d.deductions.items) ? d.deductions.items : (Array.isArray(d.deductions) ? d.deductions : []);
+      var ded = (d.deductions && typeof d.deductions.total === 'number') ? d.deductions.total : dedItems.reduce(function(s,r){ return s+(parseFloat(r.amount)||0); }, 0);
+      var net = Math.max(0, earn - ded);
+      var att = d.attendance || {};
+      lines.push('*PAYSLIP SUMMARY - ' + (d.month || '') + ' ' + (d.year || '') + '*');
+      if (comp.name) lines.push('*' + comp.name + '*');
+      lines.push('');
+      lines.push('*Employee:* ' + (emp.name || 'Employee') + (emp.id ? ' (' + emp.id + ')' : ''));
+      if (emp.designation) lines.push('*Designation:* ' + emp.designation);
+      lines.push('*Attendance:* ' + (att.daysPaid || '30') + '/' + (att.totalDays || '30') + ' Paid Days' + (parseFloat(att.lop) > 0 ? ' (LOP: ' + att.lop + ')' : ''));
+      lines.push('');
+      lines.push('*Earnings:*');
+      (d.earnings || []).forEach(function(e){ lines.push('• ' + (e.name || 'Component') + ': Rs. ' + fNum(e.salary)); });
+      lines.push('*Gross Earnings:* Rs. ' + fNum(earn));
+      lines.push('');
+      lines.push('*Deductions:*');
+      if (dedItems.length) {
+        dedItems.forEach(function(x){ lines.push('• ' + (x.name || 'Deduction') + ': Rs. ' + fNum(x.amount)); });
+      } else {
+        lines.push('• Nil');
+      }
+      lines.push('*Total Deductions:* Rs. ' + fNum(ded));
+      lines.push('');
+      lines.push('*Net Payable:* *Rs. ' + fNum(net) + '*');
+      lines.push('_(In Words: Rupees ' + _n2w(Math.round(net)) + ' Only)_');
+    } else {
+      var last = _slipsData[_slipsData.length - 1] || {};
+      var totalNet = 0;
+      lines.push('*PAYSLIP SUMMARY (' + _slipsData.length + ' Months: ' + (first.month || '') + ' ' + (first.year || '') + ' to ' + (last.month || '') + ' ' + (last.year || '') + ')*');
+      if (comp.name) lines.push('*' + comp.name + '*');
+      lines.push('');
+      lines.push('*Employee:* ' + (emp.name || 'Employee') + (emp.id ? ' (' + emp.id + ')' : ''));
+      if (emp.designation) lines.push('*Designation:* ' + emp.designation);
+      lines.push('');
+      _slipsData.forEach(function(d){
+        var eTot = (d.earnings || []).reduce(function(s,r){ return s+(parseFloat(r.salary)||0); }, 0);
+        var dItems = (d.deductions && d.deductions.items) ? d.deductions.items : [];
+        var dTot = (d.deductions && typeof d.deductions.total === 'number') ? d.deductions.total : dItems.reduce(function(s,r){ return s+(parseFloat(r.amount)||0); }, 0);
+        var nPay = Math.max(0, eTot - dTot);
+        totalNet += nPay;
+        lines.push('• ' + (d.month || '') + ' ' + (d.year || '') + ': Gross Rs. ' + fNum(eTot) + ' | Ded Rs. ' + fNum(dTot) + ' | *Net Rs. ' + fNum(nPay) + '*');
+      });
+      lines.push('');
+      lines.push('*Total Net Disbursed (' + _slipsData.length + ' Months):* *Rs. ' + fNum(totalNet) + '*');
+    }
+    var phone = String(emp.mobile || emp.phone || '').replace(/[^0-9]/g, '');
+    var url = phone.length >= 10
+      ? 'https://api.whatsapp.com/send?phone=91' + phone.slice(-10)
+      : 'https://web.whatsapp.com/';
+    var pdfName = (document.title || 'Payslip').replace(/[^a-zA-Z0-9_-]+/g, '_') + '.pdf';
+
+    function _downloadAndOpenWa(blob, waWin) {
+      var bUrl = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = bUrl;
+      a.download = pdfName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function(){ URL.revokeObjectURL(bUrl); }, 30000);
+      if (waWin) { waWin.location.href = url; } else { window.open(url, '_blank'); }
+    }
+
+    if (typeof html2pdf === 'undefined') {
+      alert('PDF generation library is unavailable. Opening Print dialog to Save as PDF.');
+      window.print();
+      return;
+    }
+
+    var canFileShare = false;
+    try {
+      canFileShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function' && typeof navigator.canShare === 'function' && typeof File === 'function' && navigator.canShare({ files: [new File(['x'], 'slip.pdf', { type: 'application/pdf' })] });
+    } catch (e) { canFileShare = false; }
+
+    var preWin = !canFileShare ? window.open('', '_blank') : null;
+    if (preWin) {
+      preWin.document.write('<p style="font-family:sans-serif;padding:24px;">Generating Payslip PDF &amp; opening WhatsApp...</p>');
+    }
+
+    var wrap = document.getElementById('slipWrap');
+    var sandbox = document.createElement('div');
+    sandbox.style.cssText = 'position:absolute;left:-10000px;top:0;width:180mm;background:#fff;z-index:-1;';
+    var pdfRoot = document.createElement('div');
+    pdfRoot.className = 'ss-pdf-root';
+    pdfRoot.innerHTML = '<div class="slip-multi-wrap">' + (wrap ? wrap.innerHTML : '') + '</div>';
+    sandbox.appendChild(pdfRoot);
+    document.body.appendChild(sandbox);
+
+    html2pdf().set({
+      margin: [14, 15, 14, 15],
+      filename: pdfName,
+      image: { type: 'jpeg', quality: 0.98 },
+      html2canvas: { scale: 2, useCORS: true, letterRendering: true, scrollX: 0, scrollY: 0, backgroundColor: '#ffffff' },
+      jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait', compress: true },
+      pagebreak: { mode: ['css', 'legacy'], avoid: ['tr', '.c3-tot-row', '.c3-net-bar'] }
+    }).from(pdfRoot).outputPdf('blob').then(function(blob) {
+      sandbox.remove();
+      if (canFileShare) {
+        var file = new File([blob], pdfName, { type: 'application/pdf' });
+        return navigator.share({ files: [file] }).catch(function(err) {
+          if (err && err.name === 'AbortError') return;
+          _downloadAndOpenWa(blob, null);
+        });
+      }
+      _downloadAndOpenWa(blob, preWin);
+    }).catch(function() {
+      sandbox.remove();
+      if (preWin && !preWin.closed) { preWin.close(); }
+      alert('Could not generate Payslip PDF. Opening Print dialog instead.');
+      window.print();
+    });
   };
 })();
 </script>
@@ -2654,12 +2884,126 @@ ${_CSS_GLOBAL}
     return generateMulti([data], format || data.format || 'corporate');
   }
 
+  /**
+   * Build formatted plain-text / WhatsApp markdown summary for single or multi-month salary slips.
+   */
+  function buildWhatsAppText(dataOrList) {
+    const list = Array.isArray(dataOrList) ? dataOrList : [dataOrList];
+    if (!list.length) return '';
+
+    const fmtInr = (n) => (parseFloat(n) || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const rawFirst = list[0] || {};
+    const first = _extractSlipData(rawFirst);
+    const firstMonth = rawFirst.month || 'April';
+    const firstYear = rawFirst.year || new Date().getFullYear();
+    const lines = [];
+
+    if (list.length === 1) {
+      const att = rawFirst.attendance || {};
+      const paidDays = att.daysPaid ?? '30';
+      const totalDays = att.totalDays ?? '30';
+      const lop = parseFloat(att.lop) || 0;
+      const net = Math.max(0, first.netPay);
+
+      lines.push(`*PAYSLIP SUMMARY – ${firstMonth} ${firstYear}*`);
+      if (first.rawCompName && first.rawCompName !== 'COMPANY NAME') lines.push(`*${first.rawCompName}*`);
+      lines.push('');
+      lines.push(`*Employee:* ${first.rawEmpName}${first.empId && first.empId !== '--' ? ` (${first.empId})` : ''}`);
+      if (first.rawEmpDesignation && first.rawEmpDesignation !== '--') lines.push(`*Designation:* ${first.rawEmpDesignation}`);
+      lines.push(`*Attendance:* ${paidDays}/${totalDays} Paid Days${lop > 0 ? ` (LOP: ${att.lop})` : ''}`);
+      lines.push('');
+      lines.push('*Earnings:*');
+      first.earnings.forEach(e => lines.push(`• ${e.name}: ₹${fmtInr(e.salary)}`));
+      lines.push(`*Gross Earnings:* ₹${fmtInr(first.totalEarn)}`);
+      lines.push('');
+      lines.push('*Deductions:*');
+      if (first.dedItems.length) {
+        first.dedItems.forEach(d => lines.push(`• ${d.name}: ₹${fmtInr(d.amount)}`));
+      } else {
+        lines.push('• Nil');
+      }
+      lines.push(`*Total Deductions:* ₹${fmtInr(first.totalDed)}`);
+      lines.push('');
+      lines.push(`*Net Payable:* *₹${fmtInr(net)}*`);
+      lines.push(`_(In Words: Rupees ${_numToWords(Math.round(net))} Only)_`);
+    } else {
+      const rawLast = list[list.length - 1] || {};
+      const lastMonth = rawLast.month || '';
+      const lastYear = rawLast.year || '';
+      let totalNet = 0;
+      lines.push(`*PAYSLIP SUMMARY (${list.length} Months: ${firstMonth} ${firstYear} – ${lastMonth} ${lastYear})*`);
+      if (first.rawCompName && first.rawCompName !== 'COMPANY NAME') lines.push(`*${first.rawCompName}*`);
+      lines.push('');
+      lines.push(`*Employee:* ${first.rawEmpName}${first.empId && first.empId !== '--' ? ` (${first.empId})` : ''}`);
+      if (first.rawEmpDesignation && first.rawEmpDesignation !== '--') lines.push(`*Designation:* ${first.rawEmpDesignation}`);
+      lines.push('');
+      list.forEach(item => {
+        const s = _extractSlipData(item);
+        const itemNet = Math.max(0, s.netPay);
+        totalNet += itemNet;
+        lines.push(`• ${item.month || ''} ${item.year || ''}: Gross ₹${fmtInr(s.totalEarn)} | Ded ₹${fmtInr(s.totalDed)} | *Net ₹${fmtInr(itemNet)}*`);
+      });
+      lines.push('');
+      lines.push(`*Total Net Disbursed (${list.length} Months):* *₹${fmtInr(totalNet)}*`);
+    }
+
+    return lines.join('\n');
+  }
+
+  /**
+   * Build WhatsApp share URL (`https://api.whatsapp.com/send?...`) for a single or multi-month payslip.
+   */
+  function buildWhatsAppUrl(dataOrList, mobile) {
+    const list = Array.isArray(dataOrList) ? dataOrList : [dataOrList];
+    const first = list[0] || {};
+    const text = buildWhatsAppText(list);
+    const digits = String(mobile || first.employee?.mobile || first.employee?.phone || '').replace(/[^0-9]/g, '');
+    const encoded = encodeURIComponent(text);
+    return digits.length >= 10
+      ? `https://api.whatsapp.com/send?phone=91${digits.slice(-10)}&text=${encoded}`
+      : `https://api.whatsapp.com/send?text=${encoded}`;
+  }
+
+  function buildPdfFilename(dataOrList) {
+    const list = Array.isArray(dataOrList) ? dataOrList : [dataOrList];
+    if (!list.length) return 'Payslip.pdf';
+    const first = list[0] || {};
+    const last = list[list.length - 1] || {};
+    const clean = (s, fb) => (String(s || fb || '').trim().replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || fb);
+    const comp = clean(first.company?.name, 'Company');
+    const emp = clean(first.employee?.name, 'Employee');
+    if (list.length === 1) {
+      return `${comp}_${emp}_${clean(first.month, 'Month')}_${clean(first.year, 'Year')}_Payslip.pdf`;
+    }
+    return `${comp}_${emp}_${clean(first.month, 'Start')}_to_${clean(last.month, 'End')}_${clean(first.year, 'Year')}_Payslips.pdf`;
+  }
+
+  /**
+   * Build self-contained HTML + scoped CSS for generating clean A4 PDFs via html2pdf.js
+   * without leaking resets or body styles into the host document.
+   */
+  function buildScopedPdfHtml(dataOrList, format) {
+    const list = Array.isArray(dataOrList) ? dataOrList : [dataOrList];
+    if (!list.length) return '';
+    const resolvedFormat = (format || list[0]?.format || 'corporate').toLowerCase();
+    const scopedCss = _CSS_GLOBAL
+      .replace(/@import\s+url\([^)]+\);?/gi, '')
+      .replace(/\*\s*,\s*\*::before\s*,\s*\*::after/g, '.ss-pdf-root, .ss-pdf-root *, .ss-pdf-root *::before, .ss-pdf-root *::after')
+      .replace(/\bbody\s*\{/g, '.ss-pdf-root {');
+    const slipsHtml = list.map(d => renderSingleSlipPage(d, resolvedFormat)).join('\n');
+    return `<style>${scopedCss}</style><div class="ss-pdf-root"><div class="slip-multi-wrap">${slipsHtml}</div></div>`;
+  }
+
   /* ─────────────────────── PUBLIC API ────────────────────────────────────── */
 
   const engine = {
     generate,
     generateMulti,
-    renderSingleSlipPage
+    renderSingleSlipPage,
+    buildWhatsAppText,
+    buildWhatsAppUrl,
+    buildPdfFilename,
+    buildScopedPdfHtml
   };
 
   if (typeof window !== 'undefined') {

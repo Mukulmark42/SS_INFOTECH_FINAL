@@ -8,3 +8,6 @@ Thumbs.db
 
 # Dependencies (project is zero-dependency by design)
 node_modules/
+telegram-bot/node_modules/
+telegram-bot/.env
+telegram-bot/.env.local

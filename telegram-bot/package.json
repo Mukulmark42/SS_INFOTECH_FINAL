@@ -1,0 +1,20 @@
+{
+  "name": "ss-infotech-telegram-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "24/7 Cloud Telegram Bot for SS INFOTECH Salary Slip PDF generation via chat",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node test/bot-smoke.test.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.49.1",
+    "dotenv": "^16.4.7",
+    "grammy": "^1.35.0",
+    "puppeteer": "^24.4.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

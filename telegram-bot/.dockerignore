@@ -1,0 +1,7 @@
+node_modules
+telegram-bot/node_modules
+.env
+telegram-bot/.env
+.git
+scratch
+*.log

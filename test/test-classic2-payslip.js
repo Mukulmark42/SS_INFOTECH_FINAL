@@ -114,9 +114,12 @@ console.log('✓ Computer generated statement disclaimer retained');
 
 // 8. Multi-slip and standalone HTML generation
 const fullHtml = SalarySlipEngine.generate(sampleData, 'classic2');
-assert.ok(fullHtml.includes('Classic Format 2'), 'Format switcher contains Classic Format 2 option');
+assert.ok(fullHtml.includes('>Classic Format</option>'), 'Format switcher contains Classic Format option');
+assert.ok(fullHtml.includes('>Hullect Format</option>'), 'Format switcher contains Hullect Format option');
+assert.strictEqual(fullHtml.includes('Classic Format 2'), false, 'Format switcher no longer contains old Classic Format 2 label');
+assert.strictEqual(fullHtml.includes('Corporate Standard (Classic Box)'), false, 'Format switcher no longer contains old Corporate Standard (Classic Box) label');
 assert.ok(fullHtml.includes('_renderCls2'), 'Embedded script contains _renderCls2');
-console.log('✓ Standalone printable page & interactive switcher support Classic Format 2');
+console.log('✓ Standalone printable page & interactive switcher support Classic Format & Hullect Format');
 
 // 9. Refined Professional Margins & Alignment Verification
 assert.ok(singleHtml.includes('c2-emp-l1'), 'Employee table has aligned left column class');

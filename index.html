@@ -2094,8 +2094,8 @@
               <div class="ss-field">
                 <label class="ss-label">Payslip Corporate Format <span class="ss-required">*</span></label>
                 <select class="form-select form-select-sm" id="ss-format" onchange="App.onSlipFormatChange(this.value)">
-                  <option value="corporate" selected>Corporate Standard (Classic Box)</option>
-                  <option value="classic2">Classic Format 2</option>
+                  <option value="corporate" selected>Hullect Format</option>
+                  <option value="classic2">Classic Format</option>
                   <option value="classic3">YCPL / VIVO</option>
                   <option value="modern">Modern Corporate (Executive Navy &amp; Emerald)</option>
                   <option value="compact">Corporate Compact (Enterprise Slate)</option>
@@ -2330,16 +2330,17 @@
               <div class="d-flex align-items-center gap-2">
                 <label class="ss-label mb-0 fw-semibold text-nowrap"><i class="bi bi-file-earmark-ruled text-primary me-1"></i>Corporate Format:</label>
                 <select class="form-select form-select-sm" id="ss-format-summary" style="width: auto; min-width: 230px;" onchange="App.onSlipFormatChange(this.value)">
-                  <option value="corporate" selected>Corporate Standard (Classic Box)</option>
-                  <option value="classic2">Classic Format 2</option>
+                  <option value="corporate" selected>Hullect Format</option>
+                  <option value="classic2">Classic Format</option>
                   <option value="classic3">YCPL / VIVO</option>
                   <option value="modern">Modern Corporate (Executive Navy &amp; Emerald)</option>
                   <option value="compact">Corporate Compact (Enterprise Slate)</option>
                 </select>
               </div>
-              <div class="d-flex gap-2">
+              <div class="d-flex gap-2 flex-wrap">
                 <button class="btn btn-outline-secondary btn-sm" onclick="App.resetSlipForm()"><i class="bi bi-arrow-counterclockwise me-1"></i>Reset Form</button>
                 <button class="btn btn-success btn-sm" onclick="App.saveSlipEmployee()"><i class="bi bi-save-fill me-1"></i>Save Payslip</button>
+                <button class="btn btn-success btn-sm" style="background:#16a34a;border-color:#15803d;" onclick="App.shareSlipWhatsApp()" title="Generate Salary Slip PDF &amp; Share on WhatsApp"><i class="bi bi-whatsapp me-1"></i>WhatsApp PDF</button>
                 <button class="btn btn-primary btn-sm" onclick="App.generateSalarySlip()"><i class="bi bi-printer-fill me-1"></i>Generate &amp; Print</button>
               </div>
             </div>

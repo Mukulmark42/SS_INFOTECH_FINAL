@@ -7274,6 +7274,7 @@ Tax & Financial Consultancy Services`);
           <div class="ss-saved-actions">
             <button class="btn btn-sm btn-outline-primary" onclick="App.editSlipRecord('${r.id}')" title="Edit"><i class="bi bi-pencil"></i></button>
             <button class="btn btn-sm btn-outline-success" onclick="App.reprintSlipRecord('${r.id}')" title="Reprint"><i class="bi bi-printer"></i></button>
+            <button class="btn btn-sm btn-outline-success" onclick="App.shareSlipWhatsApp('${r.id}')" title="Share on WhatsApp"><i class="bi bi-whatsapp"></i></button>
             <button class="btn btn-sm btn-outline-secondary" onclick="App.downloadSlipRecord('${r.id}')" title="Download JSON"><i class="bi bi-download"></i></button>
             <button class="btn btn-sm btn-outline-danger" onclick="App.deleteSlipRecord('${r.id}')" title="Delete"><i class="bi bi-trash"></i></button>
           </div>
@@ -7341,6 +7342,9 @@ Tax & Financial Consultancy Services`);
               <button class="btn btn-sm btn-outline-success" onclick="App.printAllCustomerSlips('${encodedKey}')" title="Print All Generated Slips for this Customer">
                 <i class="bi bi-printer me-1"></i>Print All (${cust.totalSlips})
               </button>
+              <button class="btn btn-sm btn-outline-success" onclick="App.shareCustomerSlipsWhatsApp('${encodedKey}')" title="Share Payslip Summary on WhatsApp">
+                <i class="bi bi-whatsapp me-1"></i>WhatsApp
+              </button>
               <button class="btn btn-sm btn-outline-secondary" onclick="App.toggleCustomerDrawer('${encodedKey}')" title="Toggle Month Slips">
                 <i class="bi bi-${isDrawerOpen ? 'chevron-up' : 'chevron-down'} me-1"></i>${isDrawerOpen ? 'Hide Slips' : `Slips (${cust.totalSlips})`}
               </button>
@@ -7359,43 +7363,7 @@ Tax & Financial Consultancy Services`);
           </div>
 
           <div class="ss-cust-slips-list">
-            ${cust.slips.map(s => {
-              const net = parseFloat(s.netPay) || 0;
-              const gross = parseFloat(s.totalEarning) || 0;
-              const ded = parseFloat(s.totalDeduction) || 0;
-              const genDate = s.createdAt ? new Date(s.createdAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '';
-              return `
-              <div class="ss-slip-subrow">
-                <div class="d-flex align-items-center gap-2" style="min-width:180px;">
-                  <span class="badge bg-primary-subtle text-primary border border-primary-subtle font-monospace py-1 px-2">
-                    <i class="bi bi-calendar-event me-1"></i>${_esc(s.month)} ${_esc(s.year)}
-                  </span>
-                  <span class="text-muted small">${_esc(s.daysPaid || '30')}/${_esc(s.totalDays || '30')} Days</span>
-                </div>
-
-                <div class="d-flex align-items-center gap-3 small text-muted">
-                  <span>Gross: <strong class="text-body">₹ ${gross.toLocaleString('en-IN', {minimumFractionDigits:2})}</strong></span>
-                  <span>Ded: <strong class="text-danger">₹ ${ded.toLocaleString('en-IN', {minimumFractionDigits:2})}</strong></span>
-                  <span>Net Pay: <strong class="text-success fs-6">₹ ${net.toLocaleString('en-IN', {minimumFractionDigits:2})}</strong></span>
-                  ${genDate ? `<span class="d-none d-lg-inline text-subtle" style="font-size:11px;">(${genDate})</span>` : ''}
-                </div>
-
-                <div class="d-flex align-items-center gap-1">
-                  <button class="btn btn-sm btn-outline-success py-0 px-2" onclick="App.reprintSlipRecord('${s.id}')" title="Print this Payslip">
-                    <i class="bi bi-printer me-1"></i>Print
-                  </button>
-                  <button class="btn btn-sm btn-outline-primary py-0 px-2" onclick="App.editSlipRecord('${s.id}')" title="Edit this Payslip">
-                    <i class="bi bi-pencil me-1"></i>Edit
-                  </button>
-                  <button class="btn btn-sm btn-outline-secondary py-0 px-1.5" onclick="App.downloadSlipRecord('${s.id}')" title="Download JSON">
-                    <i class="bi bi-download"></i>
-                  </button>
-                  <button class="btn btn-sm btn-outline-danger py-0 px-1.5" onclick="App.deleteSlipRecord('${s.id}')" title="Delete this month's slip">
-                    <i class="bi bi-trash"></i>
-                  </button>
-                </div>
-              </div>`;
-            }).join('')}
+            ${cust.slips.map(s => _renderSlipSubrowHtml(s)).join('')}
           </div>
         </div>
       </div>`;
@@ -7485,6 +7453,110 @@ Tax & Financial Consultancy Services`);
     });
   }
 
+  function _findEmployeeMobile(emp) {
+    if (!emp) return '';
+    const direct = String(emp.mobile || emp.phone || '').replace(/[^0-9]/g, '');
+    if (direct.length >= 10) return direct;
+    if (typeof DB.getClients !== 'function') return '';
+    const clients = DB.getClients() || [];
+    const pan = (emp.pan || '').trim().toUpperCase();
+    const name = (emp.name || '').trim().toUpperCase();
+    const matched = (pan ? clients.find(c => (c.pan || '').trim().toUpperCase() === pan && c.mobile) : null)
+      || (name ? clients.find(c => (c.name || '').trim().toUpperCase() === name && c.mobile) : null);
+    return matched ? String(matched.mobile).replace(/[^0-9]/g, '') : '';
+  }
+
+  function _slipRecordToData(r) {
+    let logoData = r.companyLogo || null;
+    if (!logoData && typeof DB.getSlipCompanies === 'function') {
+      const comps = DB.getSlipCompanies();
+      const match = comps.find(c =>
+        (r.companyId && c.id === r.companyId) ||
+        (r.companyName && c.name && c.name.trim().toUpperCase() === r.companyName.trim().toUpperCase())
+      );
+      if (match && match.logoData) logoData = match.logoData;
+    }
+    const employee = {
+      id: r.empCode,
+      name: r.empName,
+      location: r.location,
+      division: r.division,
+      designation: r.designation,
+      doj: r.doj,
+      uan: r.uan,
+      esic: r.esic,
+      pan: r.pan,
+      bankName: r.bankName,
+      acNo: r.acNo,
+      ifsc: r.ifsc,
+      mobile: r.mobile || ''
+    };
+    if (!employee.mobile) {
+      employee.mobile = _findEmployeeMobile(employee);
+    }
+    return {
+      company: {
+        name: r.companyName,
+        address: r.companyAddress,
+        logoData,
+        logoText: r.companyLogoText,
+        phone: r.companyPhone,
+        email: r.companyEmail
+      },
+      month: r.month,
+      year: r.year,
+      employee,
+      attendance: {
+        totalDays: r.totalDays,
+        daysPaid: r.daysPaid,
+        lop: r.lop
+      },
+      earnings: r.earnings || [],
+      deductions: { items: r.deductions || [], total: r.totalDeduction || 0 }
+    };
+  }
+
+  function _renderSlipSubrowHtml(s) {
+    const net = parseFloat(s.netPay) || 0;
+    const gross = parseFloat(s.totalEarning) || 0;
+    const ded = parseFloat(s.totalDeduction) || 0;
+    const genDate = s.createdAt ? new Date(s.createdAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '';
+    return `
+      <div class="ss-slip-subrow">
+        <div class="d-flex align-items-center gap-2" style="min-width:180px;">
+          <span class="badge bg-primary-subtle text-primary border border-primary-subtle font-monospace py-1 px-2">
+            <i class="bi bi-calendar-event me-1"></i>${_esc(s.month)} ${_esc(s.year)}
+          </span>
+          <span class="text-muted small">${_esc(s.daysPaid || '30')}/${_esc(s.totalDays || '30')} Days</span>
+        </div>
+
+        <div class="d-flex align-items-center gap-3 small text-muted">
+          <span>Gross: <strong class="text-body">₹ ${gross.toLocaleString('en-IN', {minimumFractionDigits:2})}</strong></span>
+          <span>Ded: <strong class="text-danger">₹ ${ded.toLocaleString('en-IN', {minimumFractionDigits:2})}</strong></span>
+          <span>Net Pay: <strong class="text-success fs-6">₹ ${net.toLocaleString('en-IN', {minimumFractionDigits:2})}</strong></span>
+          ${genDate ? `<span class="d-none d-lg-inline text-subtle" style="font-size:11px;">(${genDate})</span>` : ''}
+        </div>
+
+        <div class="d-flex align-items-center gap-1">
+          <button class="btn btn-sm btn-outline-success py-0 px-2" onclick="App.reprintSlipRecord('${s.id}')" title="Print this Payslip">
+            <i class="bi bi-printer me-1"></i>Print
+          </button>
+          <button class="btn btn-sm btn-outline-success py-0 px-2" onclick="App.shareSlipWhatsApp('${s.id}')" title="Share on WhatsApp">
+            <i class="bi bi-whatsapp me-1"></i>WhatsApp
+          </button>
+          <button class="btn btn-sm btn-outline-primary py-0 px-2" onclick="App.editSlipRecord('${s.id}')" title="Edit this Payslip">
+            <i class="bi bi-pencil me-1"></i>Edit
+          </button>
+          <button class="btn btn-sm btn-outline-secondary py-0 px-1.5" onclick="App.downloadSlipRecord('${s.id}')" title="Download JSON">
+            <i class="bi bi-download"></i>
+          </button>
+          <button class="btn btn-sm btn-outline-danger py-0 px-1.5" onclick="App.deleteSlipRecord('${s.id}')" title="Delete this month's slip">
+            <i class="bi bi-trash"></i>
+          </button>
+        </div>
+      </div>`;
+  }
+
   function printAllCustomerSlips(encodedKey) {
     const customerKey = decodeURIComponent(encodedKey);
     const customers = DB.getSlipCustomers();
@@ -7494,39 +7566,7 @@ Tax & Financial Consultancy Services`);
       return;
     }
 
-    const dataList = cust.slips.map(r => ({
-      company: {
-        name: r.companyName,
-        address: r.companyAddress,
-        logoData: r.companyLogo,
-        logoText: r.companyLogoText,
-        phone: r.companyPhone,
-        email: r.companyEmail
-      },
-      month: r.month,
-      year: r.year,
-      employee: {
-        id: r.empCode,
-        name: r.empName,
-        location: r.location,
-        division: r.division,
-        designation: r.designation,
-        doj: r.doj,
-        uan: r.uan,
-        esic: r.esic,
-        pan: r.pan,
-        bankName: r.bankName,
-        acNo: r.acNo,
-        ifsc: r.ifsc
-      },
-      attendance: {
-        totalDays: r.totalDays,
-        daysPaid: r.daysPaid,
-        lop: r.lop
-      },
-      earnings: r.earnings || [],
-      deductions: { items: r.deductions || [], total: r.totalDeduction || 0 }
-    }));
+    const dataList = cust.slips.map(_slipRecordToData);
 
     const custFormat = (cust.slips && cust.slips[0] && cust.slips[0].format) || 'corporate';
     const html = SalarySlipEngine.generateMulti(dataList, custFormat);
@@ -7637,6 +7677,9 @@ Tax & Financial Consultancy Services`);
                 <button class="btn btn-sm btn-outline-success" onclick="App.printAllCustomerSlips('${encodedKey}')" title="Print All Slips">
                   <i class="bi bi-printer me-1"></i>Print All
                 </button>
+                <button class="btn btn-sm btn-outline-success" onclick="App.shareCustomerSlipsWhatsApp('${encodedKey}')" title="Share Payslip Summary on WhatsApp">
+                  <i class="bi bi-whatsapp me-1"></i>WhatsApp
+                </button>
                 <button class="btn btn-sm btn-outline-secondary" onclick="App.toggleCustomerDrawer('${encodedKey}')" title="View Monthly Slips">
                   <i class="bi bi-${isDrawerOpen ? 'chevron-up' : 'chevron-down'} me-1"></i>${isDrawerOpen ? 'Hide' : `Slips (${cust.totalSlips})`}
                 </button>
@@ -7653,43 +7696,7 @@ Tax & Financial Consultancy Services`);
               <span class="text-muted font-monospace" style="font-size:11px;">Customer: ${_esc(cust.empName)}</span>
             </div>
             <div class="ss-cust-slips-list">
-              ${cust.slips.map(s => {
-                const net = parseFloat(s.netPay) || 0;
-                const gross = parseFloat(s.totalEarning) || 0;
-                const ded = parseFloat(s.totalDeduction) || 0;
-                const genDate = s.createdAt ? new Date(s.createdAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '';
-                return `
-                <div class="ss-slip-subrow">
-                  <div class="d-flex align-items-center gap-2" style="min-width:180px;">
-                    <span class="badge bg-primary-subtle text-primary border border-primary-subtle font-monospace py-1 px-2">
-                      <i class="bi bi-calendar-event me-1"></i>${_esc(s.month)} ${_esc(s.year)}
-                    </span>
-                    <span class="text-muted small">${_esc(s.daysPaid || '30')}/${_esc(s.totalDays || '30')} Days</span>
-                  </div>
-
-                  <div class="d-flex align-items-center gap-3 small text-muted">
-                    <span>Gross: <strong class="text-body">₹ ${gross.toLocaleString('en-IN', {minimumFractionDigits:2})}</strong></span>
-                    <span>Ded: <strong class="text-danger">₹ ${ded.toLocaleString('en-IN', {minimumFractionDigits:2})}</strong></span>
-                    <span>Net Pay: <strong class="text-success fs-6">₹ ${net.toLocaleString('en-IN', {minimumFractionDigits:2})}</strong></span>
-                    ${genDate ? `<span class="d-none d-lg-inline text-subtle" style="font-size:11px;">(${genDate})</span>` : ''}
-                  </div>
-
-                  <div class="d-flex align-items-center gap-1">
-                    <button class="btn btn-sm btn-outline-success py-0 px-2" onclick="App.reprintSlipRecord('${s.id}')" title="Print this Payslip">
-                      <i class="bi bi-printer me-1"></i>Print
-                    </button>
-                    <button class="btn btn-sm btn-outline-primary py-0 px-2" onclick="App.editSlipRecord('${s.id}')" title="Edit this Payslip">
-                      <i class="bi bi-pencil me-1"></i>Edit
-                    </button>
-                    <button class="btn btn-sm btn-outline-secondary py-0 px-1.5" onclick="App.downloadSlipRecord('${s.id}')" title="Download JSON">
-                      <i class="bi bi-download"></i>
-                    </button>
-                    <button class="btn btn-sm btn-outline-danger py-0 px-1.5" onclick="App.deleteSlipRecord('${s.id}')" title="Delete this month's slip">
-                      <i class="bi bi-trash"></i>
-                    </button>
-                  </div>
-                </div>`;
-              }).join('')}
+              ${cust.slips.map(s => _renderSlipSubrowHtml(s)).join('')}
             </div>
           </div>
         </div>`;
@@ -7767,23 +7774,7 @@ Tax & Financial Consultancy Services`);
     const records = DB.getSlipRecords();
     const r = records.find(rec => rec.id === id);
     if (!r) return;
-    let logoData = r.companyLogo || null;
-    if (!logoData && typeof DB.getSlipCompanies === 'function') {
-      const comps = DB.getSlipCompanies();
-      const match = comps.find(c =>
-        (r.companyId && c.id === r.companyId) ||
-        (r.companyName && c.name && c.name.trim().toUpperCase() === r.companyName.trim().toUpperCase())
-      );
-      if (match && match.logoData) logoData = match.logoData;
-    }
-    const html = SalarySlipEngine.generate({
-      company: { name: r.companyName, address: r.companyAddress, logoData, logoText: r.companyLogoText, phone: r.companyPhone, email: r.companyEmail },
-      month: r.month, year: r.year,
-      employee: { id: r.empCode, name: r.empName, location: r.location, division: r.division, designation: r.designation, doj: r.doj, uan: r.uan, esic: r.esic, pan: r.pan, bankName: r.bankName, acNo: r.acNo, ifsc: r.ifsc },
-      attendance: { totalDays: r.totalDays, daysPaid: r.daysPaid, lop: r.lop },
-      earnings: r.earnings || [],
-      deductions: { items: r.deductions || [], total: r.totalDeduction || 0 },
-    }, r.format || 'corporate');
+    const html = SalarySlipEngine.generate(_slipRecordToData(r), r.format || 'corporate');
     const title = `${r.companyName}_${r.month}_${r.year}_Slip`;
     const win = window.open('', '_blank', 'width=900,height=700');
     if (win) {
@@ -7791,6 +7782,172 @@ Tax & Financial Consultancy Services`);
       win.document.write(html);
       win.document.close();
     }
+  }
+
+  function _triggerBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+
+  async function _sharePayslipPdfViaWhatsApp(dataOrList, format, mobile) {
+    const list = Array.isArray(dataOrList) ? dataOrList : [dataOrList];
+    if (!list.length) return;
+
+    const filename = SalarySlipEngine.buildPdfFilename(list);
+    const digits = String(mobile || list[0]?.employee?.mobile || list[0]?.employee?.phone || '').replace(/[^0-9]/g, '');
+    const waUrl = digits.length >= 10
+      ? `https://api.whatsapp.com/send?phone=91${digits.slice(-10)}`
+      : 'https://web.whatsapp.com/';
+
+    if (typeof html2pdf === 'undefined') {
+      alert('PDF generation library is unavailable offline.');
+      return;
+    }
+
+    let canSharePdfFile = false;
+    try {
+      canSharePdfFile = typeof navigator !== 'undefined'
+        && typeof navigator.share === 'function'
+        && typeof navigator.canShare === 'function'
+        && typeof File === 'function'
+        && navigator.canShare({ files: [new File(['x'], 'slip.pdf', { type: 'application/pdf' })] });
+    } catch (e) {
+      canSharePdfFile = false;
+    }
+
+    const preWin = !canSharePdfFile ? window.open('', '_blank') : null;
+    if (preWin) {
+      preWin.document.write('<div style="font-family:sans-serif;padding:28px;color:#0f172a;"><h3>Preparing Payslip PDF...</h3><p>Your salary slip PDF will download automatically and WhatsApp will open in a moment.</p></div>');
+    }
+
+    const sandbox = document.createElement('div');
+    sandbox.id = 'ss-pdf-export-sandbox';
+    sandbox.style.cssText = 'position:absolute;left:-10000px;top:0;width:180mm;background:#fff;z-index:-1;';
+    sandbox.innerHTML = SalarySlipEngine.buildScopedPdfHtml(list, format);
+    document.body.appendChild(sandbox);
+    const pdfRoot = sandbox.querySelector('.ss-pdf-root') || sandbox;
+
+    showCloudToast({
+      title: '📄 Generating Payslip PDF...',
+      message: `Preparing <strong>${_esc(filename)}</strong> for WhatsApp...`,
+      type: 'info',
+      delay: 3000
+    });
+
+    try {
+      const pdfBlob = await html2pdf().set({
+        margin: [14, 15, 14, 15],
+        filename,
+        image: { type: 'jpeg', quality: 0.98 },
+        html2canvas: {
+          scale: 2,
+          useCORS: true,
+          letterRendering: true,
+          scrollX: 0,
+          scrollY: 0,
+          backgroundColor: '#ffffff'
+        },
+        jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait', compress: true },
+        pagebreak: { mode: ['css', 'legacy'], avoid: ['tr', '.c3-tot-row', '.c3-net-bar'] }
+      }).from(pdfRoot).outputPdf('blob');
+
+      sandbox.remove();
+
+      if (canSharePdfFile) {
+        try {
+          const pdfFile = new File([pdfBlob], filename, { type: 'application/pdf' });
+          await navigator.share({ files: [pdfFile] });
+          showCloudToast({
+            title: '✅ Payslip PDF Shared',
+            message: `<strong>${_esc(filename)}</strong> sent via share sheet.`,
+            type: 'success',
+            delay: 4000
+          });
+          return;
+        } catch (shareErr) {
+          if (shareErr && shareErr.name === 'AbortError') return;
+        }
+      }
+
+      _triggerBlobDownload(pdfBlob, filename);
+      if (preWin && !preWin.closed) {
+        preWin.location.href = waUrl;
+      } else {
+        window.open(waUrl, '_blank');
+      }
+      showCloudToast({
+        title: '📎 Payslip PDF Ready for WhatsApp',
+        message: `<strong>${_esc(filename)}</strong> downloaded — attach/drop the PDF in WhatsApp to send only the PDF.`,
+        type: 'success',
+        delay: 7000
+      });
+    } catch (err) {
+      sandbox.remove();
+      console.error('Payslip PDF WhatsApp share failed:', err);
+      if (preWin && !preWin.closed) preWin.close();
+      showCloudToast({
+        title: '⚠️ PDF Generation Failed',
+        message: 'Could not generate Payslip PDF. Try Generate & Print → Save as PDF.',
+        type: 'warning',
+        delay: 5000
+      });
+    }
+  }
+
+  function shareSlipWhatsApp(id) {
+    if (id) {
+      const records = DB.getSlipRecords();
+      const r = records.find(rec => rec.id === id);
+      if (!r) return;
+      const data = _slipRecordToData(r);
+      return _sharePayslipPdfViaWhatsApp(data, r.format || 'corporate', data.employee.mobile);
+    }
+
+    const baseData = _collectSlipData();
+    if (!baseData.company.name) { alert('Please select a company.'); switchSlipTab(1); return; }
+    if (!baseData.employee.name) {
+      alert('Please enter employee name before sharing on WhatsApp.');
+      switchSlipTab(3);
+      return;
+    }
+    const selectedMonths = getSelectedSlipMonths();
+    const months = selectedMonths.length ? selectedMonths : [baseData.month || 'April'];
+    const year = baseData.year || new Date().getFullYear();
+    const lop = parseFloat(baseData.attendance.lop) || 0;
+    const mobile = _findEmployeeMobile(baseData.employee);
+
+    const dataList = months.map(month => {
+      const totalDays = _getDaysInMonth(month, year);
+      const daysPaid = Math.max(0, totalDays - lop);
+      return {
+        ...baseData,
+        month,
+        year,
+        employee: { ...baseData.employee, mobile },
+        attendance: { totalDays: String(totalDays), daysPaid: String(daysPaid), lop: String(lop) }
+      };
+    });
+
+    return _sharePayslipPdfViaWhatsApp(dataList, baseData.format || 'corporate', mobile);
+  }
+
+  function shareCustomerSlipsWhatsApp(encodedKey) {
+    const customerKey = decodeURIComponent(encodedKey);
+    const customers = DB.getSlipCustomers();
+    const cust = customers.find(c => c.customerKey === customerKey);
+    if (!cust || !cust.slips || !cust.slips.length) {
+      alert('No saved payslips found for this customer.');
+      return;
+    }
+    const dataList = cust.slips.map(_slipRecordToData);
+    const custFormat = (cust.slips[0] && cust.slips[0].format) || 'corporate';
+    return _sharePayslipPdfViaWhatsApp(dataList, custFormat, dataList[0]?.employee?.mobile);
   }
 
   function deleteSlipRecord(id) {
@@ -8087,11 +8244,13 @@ Tax & Financial Consultancy Services`);
     const year = baseData.year || new Date().getFullYear();
     const lop = parseFloat(baseData.attendance.lop) || 0;
 
-    const dataList = selectedMonths.map(month => {
+      const mobile = _findEmployeeMobile(baseData.employee);
+      const enrichedBase = mobile ? { ...baseData, employee: { ...baseData.employee, mobile } } : baseData;
+      const dataList = selectedMonths.map(month => {
       const totalDays = _getDaysInMonth(month, year);
       const daysPaid = Math.max(0, totalDays - lop);
       return {
-        ...baseData,
+        ...enrichedBase,
         month,
         year,
         attendance: {
@@ -9757,7 +9916,7 @@ Tax & Financial Consultancy Services`);
     toggleSlipMonth, selectSlipMonthsPreset, getSelectedSlipMonths,
     calcSlipNet, addSlipEarning, addSlipDeduction, resetSlipForm, saveSlipEmployee, generateSalarySlip,
     renderSavedSlips, setSlipViewMode, newSlipForCustomer, printAllCustomerSlips, toggleCustomerDrawer, toggleAllCustomerDrawers, deleteCustomerProfile,
-    editSlipRecord, reprintSlipRecord, deleteSlipRecord, onSlipFormatChange,
+    editSlipRecord, reprintSlipRecord, shareSlipWhatsApp, shareCustomerSlipsWhatsApp, deleteSlipRecord, onSlipFormatChange,
     autoGenStatementTxs, addStatementTxnRow, clearStatementTxns, recalcStatement,
     autoGenSalaryStatementTxs, addSalaryStatementTxnRow, clearSalaryStatementTxns, recalcSalaryStatement,
     onSalaryStatementIFSCInput, lookupSalaryStatementIFSC,
